@@ -80,10 +80,20 @@ export interface TableCache<T> {
    */
   upsert: (item: T) => void
   /**
-   * Remove item by ID. Decrements totalCount.
+   * Remove item by ID.
    * If the item is on a cached page, it is spliced out and subsequent
    * contiguous pages are surgically adjusted. If the item was above the
    * viewport, scroll position is corrected to prevent layout shift.
+   *
+   * ── totalCount ──
+   * • Known ID (seen in a fetched page or a previous upsert): decremented
+   *   immediately, then reconciled via the debounced `fetchCount`.
+   * • Unknown ID: `fetchCount` decides. The cache cannot tell an item on a
+   *   never-fetched page from an ID that was never in this result set, and
+   *   guessing wrong strands a row it can no longer render. Without
+   *   `fetchCount` it falls back to decrementing.
+   * • Already removed: ignored. Duplicate removals — a re-delivered event, or
+   *   two producers reporting the same change — never shrink the table twice.
    */
   remove: (id: string) => void
   /** Clear all cached pages. Next render will re-suspend. */
@@ -98,6 +108,15 @@ export interface TableCache<T> {
 
 /* ── Cache state ─────────────────────────────────────────────── */
 
+/** `knownIds` value: the item is in the result set but not on any cached page. */
+const PAGE_UNPLACED = -1
+/**
+ * `knownIds` value: the item was removed. Kept as a tombstone rather than
+ * deleted so a repeated `remove()` for the same ID is a no-op — `upsert()`
+ * clears it when the item re-enters the result set.
+ */
+const PAGE_REMOVED = -2
+
 interface CacheState<T> {
   pages: Map<number, T[]>
   totalCount: number
@@ -109,10 +128,11 @@ interface CacheState<T> {
   promise: Promise<void> | null
   /**
    * Tracks every item ID the cache has ever seen in the current result set.
-   * The value is the page index where the item was last seen. This
-   * survives page eviction and is used by `upsert()` to distinguish
-   * updates to non-cached items from genuinely new items, and by
-   * `remove()` to determine if a removed item was above the viewport
+   * The value is the page index where the item was last seen, or one of the
+   * `PAGE_UNPLACED` / `PAGE_REMOVED` sentinels. This survives page eviction
+   * and is used by `upsert()` to distinguish updates to non-cached items from
+   * genuinely new items, and by `remove()` to decide whether the removal
+   * affects `totalCount` at all and whether the item was above the viewport
    * for scroll correction.
    */
   knownIds: Map<string, number>
@@ -420,12 +440,15 @@ export function useTableCache<T>(
       }
 
       // ── Case 2: known ID on a non-cached page → skip
-      if (c.knownIds.has(id)) {
+      // A tombstoned ID is not known: the item left the set and is now
+      // re-entering it, so it counts as new below.
+      const knownPage = c.knownIds.get(id)
+      if (knownPage !== undefined && knownPage !== PAGE_REMOVED) {
         return
       }
 
       // ── Unknown ID → genuinely new to this result set ──────────
-      c.knownIds.set(id, -1) // -1 = not placed on any page yet
+      c.knownIds.set(id, PAGE_UNPLACED)
 
       const sortedPageIndices = [...c.pages.keys()].sort((a, b) => a - b)
 
@@ -604,7 +627,14 @@ export function useTableCache<T>(
       const c = cacheRef.current
       const lastKnownPage = c.knownIds.get(id)
 
-      c.knownIds.delete(id)
+      // Already gone. A second removal of the same ID would shrink the table
+      // by one more row than actually left it — the rows are still cached, so
+      // the count is what decides how many of them the table renders.
+      if (lastKnownPage === PAGE_REMOVED) {
+        return
+      }
+
+      c.knownIds.set(id, PAGE_REMOVED)
 
       let removedAbsoluteIndex: number | null = null
 
@@ -618,7 +648,23 @@ export function useTableCache<T>(
         }
       }
 
-      c.totalCount = Math.max(0, c.totalCount - 1)
+      if (lastKnownPage !== undefined) {
+        // Seen in this result set → the count is definitively one lower.
+        c.totalCount = Math.max(0, c.totalCount - 1)
+        // Drift correction, as after a definitive insert in upsert().
+        if (c.fetchCount) {
+          debouncedFetchCount()
+        }
+      } else if (c.fetchCount) {
+        // Never seen: either an item on a never-fetched page (the count really
+        // did drop) or an ID that was never in this filtered result set — a
+        // subscription pushing changes the filter would have excluded. The
+        // cache cannot tell them apart, and decrementing on the second case
+        // hides a row it still holds, so let the server settle it.
+        debouncedFetchCount()
+      } else {
+        c.totalCount = Math.max(0, c.totalCount - 1)
+      }
 
       // ── Scroll correction: was the item at or above the viewport?
       // Use scrollTop (not visibleRange which includes overscan).
@@ -644,7 +690,7 @@ export function useTableCache<T>(
 
       rerender()
     },
-    [rerender, pageSize, rowStride, fetchVisibleRange],
+    [rerender, debouncedFetchCount, pageSize, rowStride, fetchVisibleRange],
   )
 
   // ── reset ──────────────────────────────────────────────────────

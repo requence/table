@@ -57,7 +57,7 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 | `getItemId` | `(item: T) => string` | — | **Required.** Extracts a unique ID from an item. Used to match items during `upsert` and `remove`. |
 | `compare` | `(a: T, b: T) => number` | — | **Required.** Comparator for sort order. Return negative if `a` comes before `b`, positive if after, `0` if equal. Used by `upsert()` to binary-search the correct insertion position. |
 | `fetchItems` | `(offset: number, limit: number) => Promise<{ items: T[]; total: number }>` | — | **Required.** Fetches a page of data from the server. Must return the items for the requested range and the total count. See [Suspense Behavior](#suspense-behavior). |
-| `fetchCount` | `() => Promise<number>` | — | Optional. Fetches just the total count. Called (debounced, 150 ms) when an `upsert` arrives for an unknown ID. See [fetchCount Debouncing](#fetchcount-debouncing). |
+| `fetchCount` | `() => Promise<number>` | — | Optional. Fetches just the total count. Called (debounced, 150 ms) when an `upsert` arrives for an unknown ID, and on every `remove`. See [fetchCount Debouncing](#fetchcount-debouncing). |
 
 ## TableCache (Return Value)
 
@@ -117,12 +117,22 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 
 `remove(id)` performs surgical cache adjustment:
 
-1. The item's ID is removed from the `knownIds` tracking map.
+1. The item's ID is marked as removed in the `knownIds` tracking map. It stays there as a **tombstone**, so a repeated `remove(id)` returns immediately — `upsert` clears it if the item ever re-enters the result set.
 2. If the item is on a cached page, it is spliced out and subsequent contiguous pages are **surgically pulled**: the first item from each next page fills the gap. The last contiguous page shrinks by one.
-3. `totalCount` is decremented by 1 (clamped to 0).
+3. `totalCount` is adjusted according to what the cache knows about the ID — see below.
 4. If the item was **above the viewport** — either on a cached page before the visible range, or its last-known page index (from `knownIds`) is before the visible range — an **immediate scroll correction** of `-(rowHeight + rowGap)` is applied to prevent layout shift.
 
-If the item ID is not found in `knownIds`, the removal is a no-op.
+### totalCount
+
+| What the cache knows about the ID | Effect on `totalCount` |
+|---|---|
+| Seen in a fetched page, or added by a previous `upsert` | Decremented by 1 (clamped to 0), then reconciled by a debounced `fetchCount` call. |
+| Never seen | `fetchCount` is queried and its answer replaces the count. Without `fetchCount`, decremented by 1. |
+| Already removed | Unchanged — the call is a no-op. |
+
+<Aside type="caution">
+  An unknown ID is ambiguous: it may be an item on a page the cache never fetched — the count really did drop — or an ID that was never in this result set at all, e.g. a subscription pushing a change the filter excludes. Decrementing in the second case hides a row the cache still holds, because `totalCount` decides how many of the cached rows the table renders. Deferring to the server is correct for both, which is why `fetchCount` is strongly recommended for any table fed by a subscription.
+</Aside>
 
 ## Reset Behavior
 
@@ -137,7 +147,7 @@ Use `reset()` when the underlying data has changed in a way that can't be expres
 
 ## fetchCount Debouncing
 
-When `fetchCount` is provided and an unknown item arrives via `upsert`, the cache schedules a debounced call to `fetchCount()` with a **150 ms** delay. If another `upsert` arrives within that window, the timer is reset. This prevents a burst of real-time events from triggering many redundant count queries.
+When `fetchCount` is provided, the cache schedules a debounced call to `fetchCount()` with a **150 ms** delay — when an unknown item arrives via `upsert`, and on every `remove` (to settle an unknown ID, or to correct drift after a known one). If another mutation arrives within that window, the timer is reset. This prevents a burst of real-time events from triggering many redundant count queries.
 
 When the count response arrives, the cache:
 
@@ -146,4 +156,4 @@ When the count response arrives, the cache:
 3. Resets `pendingAboveCount` to 0.
 4. Calls `scrollBy(aboveAdjustment * (rowHeight + rowGap))` on the VirtualTable handle to keep visible content stable.
 
-If `fetchCount` is not provided, the cache falls back to incrementing `totalCount` by 1 for each new item. This is simpler but may drift if items are frequently inserted on pages the cache hasn't loaded.
+If `fetchCount` is not provided, the cache falls back to adjusting `totalCount` by 1 per new or removed item. This is simpler but may drift if items are frequently inserted on pages the cache hasn't loaded, or if removals arrive for IDs it has never seen.

@@ -101,13 +101,16 @@ The cache remembers every item ID it has ever seen across all fetched pages, alo
 | -------- | ------ |
 | Item on a currently loaded page | Update in-place |
 | Item seen before, page no longer loaded | Skip (no count change) |
+| Item previously removed | Treated as new — the tombstone is cleared |
 | Genuinely new item | Insert or defer to server |
 
 The stored page index is also used during `remove()` to determine whether scroll correction is needed — if the item's last-known page is before the visible range, the removal shifts content above the viewport.
 
+Removed IDs are kept in the map as a tombstone rather than deleted. Whether an ID is known, unknown or already removed is what tells `remove()` how to treat `totalCount` — see below.
+
 ## Debounced `fetchCount`
 
-When `fetchCount` is provided in the options, the cache calls it (debounced at 150 ms) after upserts for unknown IDs. This replaces the optimistic `totalCount` adjustment with the **authoritative count from the server**.
+When `fetchCount` is provided in the options, the cache calls it (debounced at 150 ms) after upserts for unknown IDs, and after every removal. This replaces the optimistic `totalCount` adjustment with the **authoritative count from the server**.
 
 ```ts
 const cache = useTableCache('users', {
@@ -124,23 +127,23 @@ The debounce prevents a burst of real-time events from firing many count request
 
 When the count response arrives, the cache also applies **scroll correction**: if `pendingAboveCount` is greater than zero, the cache calls `scrollBy(pendingAboveCount * rowHeight)` on the VirtualTable handle to keep the visible content stable.
 
-If `fetchCount` is not provided, the cache falls back to `totalCount += 1` on insert and `totalCount -= 1` on remove.
+If `fetchCount` is not provided, the cache falls back to `totalCount += 1` on insert and `totalCount -= 1` on remove — including for IDs it has never seen, which is where drift comes from. A repeated removal of the same ID is still ignored.
 
 ## Remove with surgical adjustment
 
 `remove(id)` deletes an item from the cache without invalidating subsequent pages:
 
-1. The item's ID is removed from the `knownIds` tracking map.
+1. The item's ID is tombstoned in the `knownIds` tracking map. A second `remove()` for the same ID does nothing at all.
 2. If the item is on a cached page, it is spliced out and subsequent contiguous pages are **surgically pulled**: the first item from each next page fills the gap, maintaining page boundaries. The last contiguous page shrinks by one.
 3. If the item is known but not on a cached page, the cache uses its last-known page index to determine position relative to the viewport.
-4. `totalCount` is decremented by 1.
+4. `totalCount` is decremented by 1 — but only for an ID the cache has actually seen. For an unknown ID it queries `fetchCount` instead of guessing, because an unknown ID is either an item on a never-fetched page or an ID that was never in this result set, and decrementing for the latter hides a row the cache still holds.
 5. If the item was **above the viewport** (either on a cached page before the visible range, or its last-known page is before the visible range), an **immediate scroll correction** of `-rowHeight` is applied to prevent layout shift.
 
 ```ts
 cache.remove('user-123')
 ```
 
-Unlike upsert (where scroll correction is deferred until `fetchCount` resolves), remove applies scroll correction immediately because `totalCount` is decremented on the same render — the virtualizer's height changes right away.
+Unlike upsert (where scroll correction is deferred until `fetchCount` resolves), remove applies scroll correction immediately for a known ID, because `totalCount` is decremented on the same render — the virtualizer's height changes right away.
 
 ## Scroll position correction
 
