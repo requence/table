@@ -125,7 +125,6 @@ interface CacheState<T> {
   fetchItems: UseTableCacheOptions<T>['fetchItems']
   fetchCount: UseTableCacheOptions<T>['fetchCount']
   getItemId: UseTableCacheOptions<T>['getItemId']
-  promise: Promise<void> | null
   /**
    * Tracks every item ID the cache has ever seen in the current result set.
    * The value is the page index where the item was last seen, or one of the
@@ -148,73 +147,178 @@ interface CacheState<T> {
   pendingAboveCount: number
 }
 
-/* ── Module-level cache keyed by useId() ─────────────────────── */
-// useId() survives Suspense throws, so the map key is stable.
-// The `deps` string on each entry tracks when the dataset parameters
-// change (sort, filter, scope). A deps mismatch replaces the entry.
+/* ── The cache lives per hook instance ───────────────────────── */
+// Each mounted `useTableCache` owns its pages, `totalCount` and `knownIds`
+// outright (see `statesRef` in the hook). Two components that pass the SAME
+// key are two independent caches.
+//
+// They must be. A shared cache means a shared `totalCount` and shared pages,
+// while `fetchItems`/`fetchCount` are re-pointed at whichever instance rendered
+// most recently — so one instance's rows end up under the other instance's
+// count, and the table renders real rows followed by permanent placeholders.
+// Only the two instances' *identity* separates them, and the caller's key is
+// not an identity: nothing stops a list from being mounted twice (a route
+// transition that retains the old tree, a widget mirroring the list beside it).
 
-const cacheMap = new Map<string, CacheState<any>>()
-
-function resolveCache<T>(
-  id: string,
+function createCacheState<T>(
   options: Pick<
     UseTableCacheOptions<T>,
     'fetchItems' | 'fetchCount' | 'compare' | 'getItemId'
   >,
-  pageSize: number,
+  firstPage: { items: T[]; total: number },
 ): CacheState<T> {
-  let state = cacheMap.get(id)
-  if (!state) {
-    state = {
-      pages: new Map(),
-      totalCount: 0,
-      inflight: new Set(),
-      compare: options.compare,
-      fetchItems: options.fetchItems,
-      fetchCount: options.fetchCount,
-      getItemId: options.getItemId,
-      promise: null,
-      knownIds: new Map(),
-      fetchCountTimer: null,
-      lastVisibleRange: null,
-      pendingAboveCount: 0,
-    }
-    cacheMap.set(id, state)
-
-    // Kick off initial fetch immediately
-    const s = state
-    s.promise = options
-      .fetchItems(0, pageSize)
-      .then((result) => {
-        // Only apply if this entry is still current
-        if (cacheMap.get(id) === s) {
-          s.pages.set(0, result.items)
-          s.totalCount = result.total
-          for (const item of result.items) {
-            s.knownIds.set(s.getItemId(item), 0)
-          }
-        }
-      })
-      .then(() => {
-        s.promise = null
-      })
-      .catch((error) => {
-        console.error(error)
-        throw error
-      })
+  const state: CacheState<T> = {
+    // Copied, never aliased: `upsert`/`remove` splice this array in place, and
+    // the loader's result is handed to every instance that seeds from it.
+    pages: new Map([[0, [...firstPage.items]]]),
+    totalCount: firstPage.total,
+    inflight: new Set(),
+    compare: options.compare,
+    fetchItems: options.fetchItems,
+    fetchCount: options.fetchCount,
+    getItemId: options.getItemId,
+    knownIds: new Map(),
+    fetchCountTimer: null,
+    lastVisibleRange: null,
+    pendingAboveCount: 0,
   }
-
-  state.fetchItems = options.fetchItems
-  state.fetchCount = options.fetchCount
-  state.compare = options.compare
-  state.getItemId = options.getItemId
-
+  for (const item of firstPage.items) {
+    state.knownIds.set(options.getItemId(item), 0)
+  }
   return state
 }
 
-/* ── Deferred cleanup timers (StrictMode-safe) ───────────────── */
+/* ── Initial-fetch loaders, keyed by dataset ─────────────────── */
+// The first render has no pages, so it throws to suspend — and React discards
+// the render that threw. NOTHING created in it survives the retry: not a
+// `useRef` (the hook state is thrown away with it) and not `useId()` (its
+// counter advances on every attempt, so the value differs each time). So the
+// one thing that can carry the page-0 fetch across the throw is a module-level
+// entry keyed by the dataset, i.e. the caller's key plus the reset iteration.
+// Every retry finds the same loader and re-throws the same promise, which is
+// what makes it exactly one request instead of a fetch-per-retry loop.
+//
+// A loader is dropped once a render that read it has COMMITTED (see the effect
+// in the hook), not when it is read. Reading is not enough: two instances under
+// one Suspense boundary retry together, and if the first to get past the throw
+// deleted the entry, the second would start another fetch and suspend the
+// boundary again — discarding the first one's state, which then has no loader
+// either. That ping-pongs. Holding the result until commit means both seed from
+// the same page-0 fetch, and a later mount on the same key still gets fresh
+// data because by then the entry is gone.
+//
+// Commit is the only safe anchor for that — a timer is not, because React may
+// yield mid-retry, and a deletion landing in that window is the ping-pong above.
+// But a render that never commits never runs the effect either, so a tree
+// abandoned mid-load (navigated away, discarded transition) would strand its
+// entry forever: a later mount on that key would seed page 0 from an arbitrarily
+// old snapshot, and `fetchPage` will not refresh a page it considers complete.
+// The grace timer below covers exactly that case — it drops a loader NOTHING has
+// seeded from, so it cannot race a retry that is still coming.
+//
+// A loader carries a result across a throw and nothing more. It is never a
+// shared cache: each instance copies the page into its own `CacheState`.
 
-const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
+/**
+ * How long a settled loader nothing has read is kept. Long enough that React's
+ * Suspense retry always beats it; short enough that an abandoned load does not
+ * seed a later mount. Also how a FAILED fetch is retired: within the window every
+ * render re-throws the recorded failure, so it reaches the error boundary without
+ * a fetch per retry, and after it the key is clean, so resetting the boundary (or
+ * remounting) tries again instead of re-throwing forever.
+ */
+const LOADER_GRACE_MS = 1000
+
+interface Loader<T> {
+  /** Thrown on every render until the fetch settles. It never rejects: throwing
+   *  a rejected promise leaves the Suspense boundary in its fallback forever
+   *  (React retries the render, which throws the same rejection, and no error
+   *  boundary is ever reached). The failure is recorded below instead, and the
+   *  retry throws THAT — which does reach the boundary. */
+  promise: Promise<void>
+  result: { items: T[]; total: number } | null
+  /** Set when the fetch rejected. Re-thrown by every render inside the grace
+   *  window, so the boundary sees the error without a fetch per retry. */
+  failed: boolean
+  error: unknown
+  /** Set by the first render that seeds a `CacheState` from `result`. Once true
+   *  the grace timer leaves the entry alone: a sibling may still be retrying,
+   *  and only the commit effect knows when they are all through. */
+  seeded: boolean
+  graceTimer: ReturnType<typeof setTimeout> | null
+}
+
+const loaders = new Map<string, Loader<any>>()
+
+function resolveLoader<T>(
+  loaderKey: string,
+  fetchItems: UseTableCacheOptions<T>['fetchItems'],
+  pageSize: number,
+): Loader<T> {
+  const existing = loaders.get(loaderKey)
+  if (existing) {
+    return existing
+  }
+
+  const loader: Loader<T> = {
+    promise: undefined as never,
+    result: null,
+    failed: false,
+    error: null,
+    seeded: false,
+    graceTimer: null,
+  }
+  loader.promise = fetchItems(0, pageSize)
+    .then((result) => {
+      loader.result = result
+    })
+    .catch((error: unknown) => {
+      // Recorded, not re-thrown: `promise` has to fulfill so React retries the
+      // render, and the retry is what hands the error to the boundary.
+      loader.failed = true
+      loader.error = error
+      console.error(error)
+    })
+    .finally(() => {
+      loader.graceTimer = setTimeout(() => {
+        loader.graceTimer = null
+        // Identity-checked: the entry may already have been retired at commit
+        // and replaced by a newer mount's loader for the same key.
+        if (loaders.get(loaderKey) === loader && !loader.seeded) {
+          loaders.delete(loaderKey)
+        }
+      }, LOADER_GRACE_MS)
+    })
+  loaders.set(loaderKey, loader)
+  return loader
+}
+
+function retireLoader(loaderKey: string) {
+  const loader = loaders.get(loaderKey)
+  if (!loader) {
+    return
+  }
+  if (loader.graceTimer) {
+    clearTimeout(loader.graceTimer)
+    loader.graceTimer = null
+  }
+  loaders.delete(loaderKey)
+}
+
+/* ── One mounted instance per key ────────────────────────────── */
+// A key names one dataset for one mounted instance. Caches are per instance, so
+// a duplicate key no longer corrupts anything — but the page-0 fetch above is
+// shared per key, so two instances whose options differ can seed from the same
+// first page. Which of them owns that fetch is not knowable from inside a render
+// (nothing survives the throw to identify an instance), so instead every
+// instance that finds the key already mounted refetches page 0 through its OWN
+// `fetchItems` after mounting: whoever seeded from a foreign page overwrites it,
+// and whoever seeded from their own pays one redundant request. The library
+// cannot tell a legitimate duplicate from a mistake, so it also says so once and
+// lets the caller decide.
+
+const mountedKeys = new Map<string, number>()
+const warnedKeys = new Set<string>()
 
 /* ── Hook ────────────────────────────────────────────────────── */
 
@@ -256,14 +360,54 @@ export function useTableCache<T>(
   const normalizedKey = Array.isArray(key) ? key.join('-') : String(key)
   const activeKey = [normalizedKey, iteration].join('-')
 
-  // ── Get or create cache ──────────────────────────────────────────
-  // Uses the deferred key: urgent renders keep the old cache (with data),
-  // deferred renders switch to the new cache (may suspend).
-  const currentCache = resolveCache(
-    activeKey,
-    { fetchItems, fetchCount, compare, getItemId },
-    pageSize,
-  )
+  // ── This instance's caches, one per dataset it has held ────────
+  // Keyed by `activeKey` rather than a single slot so a key change can be
+  // rendered concurrently: the urgent render keeps showing the old dataset
+  // (its cache is still here, with data) while the deferred render switches to
+  // the new one and suspends. Only the two most recent are kept — anything
+  // older cannot be rendered again, and holding its pages would be a leak.
+  const statesRef = useRef<Map<string, CacheState<T>>>(undefined as never)
+  statesRef.current ??= new Map()
+  const states = statesRef.current
+
+  let currentCache = states.get(activeKey)
+
+  if (!currentCache) {
+    // ── Suspense: throw until page 0 has landed ──────────────────
+    const loader = resolveLoader<T>(activeKey, fetchItems, pageSize)
+    if (loader.failed) {
+      // Reaches the nearest error boundary. The entry survives the grace window
+      // so retries inside it re-throw instead of refetching; once it expires the
+      // key is clean, and resetting the boundary (or remounting) tries again.
+      throw loader.error
+    }
+    if (!loader.result) {
+      throw loader.promise
+    }
+    loader.seeded = true
+
+    currentCache = createCacheState<T>(
+      { fetchItems, fetchCount, compare, getItemId },
+      loader.result,
+    )
+
+    states.set(activeKey, currentCache)
+    while (states.size > 2) {
+      const oldest = states.keys().next().value as string
+      const evicted = states.get(oldest)
+      if (evicted?.fetchCountTimer) {
+        clearTimeout(evicted.fetchCountTimer)
+      }
+      states.delete(oldest)
+    }
+  }
+
+  // The option closures are recreated on every render and capture the current
+  // filter/sort, so the cache always calls the latest ones.
+  currentCache.fetchItems = fetchItems
+  currentCache.fetchCount = fetchCount
+  currentCache.compare = compare
+  currentCache.getItemId = getItemId
 
   // Keep a ref so mutation callbacks always access the current cache
   const cacheRef = useRef(currentCache)
@@ -272,33 +416,89 @@ export function useTableCache<T>(
   // Ref to the VirtualTable imperative handle (for scroll correction)
   const tableRef = useRef<VirtualTableHandle | null>(null)
 
-  // ── Suspense: throw if initial fetch is pending ────────────────
-  if (currentCache.promise) {
-    throw currentCache.promise
-  }
+  // ── Refetch page 0 unconditionally ─────────────────────────────
+  // Unlike fetchPage(), this ignores "already cached" and "terminal page": the
+  // point is to REPLACE a page 0 this instance did not fetch itself (see the
+  // duplicate-key effect below). Pages after 0 are left alone — a seeded cache
+  // has none, and a retained one fetched them with this instance's own options.
+  const refetchFirstPage = useCallback(() => {
+    const c = cacheRef.current
+    if (c.inflight.has(0)) {
+      return
+    }
+    c.inflight.add(0)
 
-  // ── Cleanup all cache entries for this key on unmount ──────────
-  // Deferred via setTimeout(0) so React StrictMode's simulated
-  // unmount→remount cycle can cancel the timer before it fires.
+    c.fetchItems(0, pageSize).then((result) => {
+      if (cacheRef.current === c) {
+        c.pages.set(0, result.items)
+        c.totalCount = result.total
+        c.inflight.delete(0)
+        for (const item of result.items) {
+          c.knownIds.set(c.getItemId(item), 0)
+        }
+        rerender()
+      }
+    })
+  }, [pageSize, rerender])
+
+  // ── Duplicate key: reseed page 0, and warn once ────────────────
   useEffect(() => {
-    const pending = cleanupTimers.get(normalizedKey)
-    if (pending != null) {
-      clearTimeout(pending)
-      cleanupTimers.delete(normalizedKey)
+    const count = (mountedKeys.get(normalizedKey) ?? 0) + 1
+    mountedKeys.set(normalizedKey, count)
+
+    if (count > 1) {
+      // This instance mounted into a key someone else already holds, so its
+      // page 0 may have come from the other one's `fetchItems` — a different
+      // filter or sort, under that filter's `total`. Nothing later repairs it:
+      // fetchPage() treats a complete page as done. Refetch it here.
+      refetchFirstPage()
+
+      if (process.env.NODE_ENV !== 'production' && !warnedKeys.has(normalizedKey)) {
+        warnedKeys.add(normalizedKey)
+        console.warn(
+          `[useTableCache] the key "${normalizedKey}" is mounted ${count} times. ` +
+            'A key names one dataset for one mounted instance. Give each instance ' +
+            'its own key (append a row id, or the component instance id). Their ' +
+            'caches are independent, but the first page fetched for a key is ' +
+            'shared, so each extra instance has to refetch page 0 to be sure it ' +
+            'is looking at its own filter and sort.',
+        )
+      }
     }
 
     return () => {
-      const timer = setTimeout(() => {
-        cleanupTimers.delete(normalizedKey)
-        for (const k of cacheMap.keys()) {
-          if (k.startsWith(normalizedKey)) {
-            cacheMap.delete(k)
-          }
-        }
-      }, 0)
-      cleanupTimers.set(normalizedKey, timer)
+      const left = (mountedKeys.get(normalizedKey) ?? 1) - 1
+      if (left > 0) {
+        mountedKeys.set(normalizedKey, left)
+      } else {
+        mountedKeys.delete(normalizedKey)
+        warnedKeys.delete(normalizedKey)
+      }
     }
-  }, [normalizedKey])
+  }, [normalizedKey, refetchFirstPage])
+
+  // ── Retire the loader for the dataset now on screen ────────────
+  // Effects only run once a render has committed, which is exactly the point
+  // this instance no longer needs the loader — and late enough that every
+  // sibling retrying alongside it has seeded from the same page-0 fetch.
+  useEffect(() => {
+    retireLoader(activeKey)
+  }, [activeKey])
+
+  // ── Drop pending timers on unmount ─────────────────────────────
+  // The caches themselves need no cleanup: they hang off this instance's ref
+  // and are collected with it. Only the debounce timer outlives a render.
+  useEffect(
+    () => () => {
+      for (const state of states.values()) {
+        if (state.fetchCountTimer) {
+          clearTimeout(state.fetchCountTimer)
+          state.fetchCountTimer = null
+        }
+      }
+    },
+    [states],
+  )
 
   // ── Fetch a page (non-blocking, for scroll-triggered loads) ────
   const fetchPage = useCallback(
