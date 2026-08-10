@@ -24,6 +24,16 @@ function useTableCache<T>(
 
 **`key`** — A stable `CacheKey` (`string | number | (string | number)[]`) that identifies this cache. When the key changes (e.g. because a filter or sort order changed), the cache is discarded and the next render will re-suspend.
 
+<Aside type="caution">
+  A key names one dataset for **one mounted instance**. Two components mounted at
+  the same time must not pass the same key — append a row id, a widget id, or the
+  component instance id to keep them apart. Their caches are independent, so a
+  duplicate cannot corrupt either one, but the initial page-0 fetch is shared per
+  key: each extra instance has to refetch page 0 through its own `fetchItems` to
+  be sure it is looking at its own filter and sort, and it logs a warning in
+  development telling you so.
+</Aside>
+
 You can pass a single string or number:
 
 ```typescript
@@ -90,7 +100,11 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 ```
 
 <Aside type="note">
-  The cache state persists across Suspense unmount/remount cycles. On component unmount, all entries for the key are cleaned up.
+  Cache state belongs to the mounted hook instance, so it survives suspending and
+  re-suspending, and it is released when the component unmounts — a later remount
+  on the same key fetches fresh. The immediately preceding key is kept alongside
+  the current one so a key change can render concurrently (the old rows stay on
+  screen while the new dataset suspends); anything older is dropped.
 </Aside>
 
 ## Upsert Behavior
