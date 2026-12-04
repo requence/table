@@ -24,6 +24,7 @@
   "scripts": {
     "build": "NODE_ENV=production bun run build.ts",
     "check-types": "tsc --noEmit",
+    "test": "bun test",
     "cs": "changeset",
     "version": "changeset version",
     "release": "bun run build && changeset publish",

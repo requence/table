@@ -326,6 +326,7 @@ function TaskTableInner({
     rowGap: 8,
     getItemId: (t) => t.id,
     compare: (a, b) => compareTasks(a, b, sort.field, sort.direction),
+    tieBreak: sort.direction === 'ASC' ? 'asc' : 'desc',
     fetchItems: async (offset, limit) => {
       // Simulate network delay, then stall indefinitely if debugging skeletons
       await new Promise((r) => setTimeout(r, 60 + Math.random() * 60))
@@ -333,8 +334,12 @@ function TaskTableInner({
         await new Promise((r) => setTimeout(r, 100))
       }
 
-      const sorted = [...tasksDatabaseRef.current].sort((a, b) =>
-        compareTasks(a, b, sort.field, sort.direction),
+      // The simulated server breaks ties on the ID in the sort direction,
+      // which is what `tieBreak` above tells the cache.
+      const sorted = [...tasksDatabaseRef.current].sort(
+        (a, b) =>
+          compareTasks(a, b, sort.field, sort.direction) ||
+          compareTasks(a, b, 'id', sort.direction),
       )
 
       const filtered = filterText

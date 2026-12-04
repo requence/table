@@ -38,7 +38,7 @@ This guide walks you through building a complete paginated table with `@requence
 
 3. ### Create the cache
 
-   Use `useTableCache` to set up paginated, Suspense-compatible data fetching. The `compare` function determines sort order for real-time upserts:
+   Use `useTableCache` to set up paginated, Suspense-compatible data fetching. The `compare` function determines sort order for real-time upserts. It has to order rows exactly as your API returns them; if rows can share a sort value, add a [`tieBreak`](/reference/02-use-table-cache/#matching-the-servers-order):
 
    ```tsx
    import { useTableCache } from '@requence/table'

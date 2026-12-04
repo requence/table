@@ -65,9 +65,11 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 | `rowHeight` | `number` | — | **Required.** Fixed height of each row in pixels. Used to calculate scroll corrections when items are added or removed above the viewport. |
 | `rowGap` | `number` | `0` | Gap between rows in pixels. Must match the `rowGap` passed to `VirtualTable`. Used to calculate scroll corrections — each row occupies `rowHeight + rowGap` pixels of scroll space. |
 | `getItemId` | `(item: T) => string` | — | **Required.** Extracts a unique ID from an item. Used to match items during `upsert` and `remove`. |
-| `compare` | `(a: T, b: T) => number` | — | **Required.** Comparator for sort order. Return negative if `a` comes before `b`, positive if after, `0` if equal. Used by `upsert()` to binary-search the correct insertion position. |
+| `compare` | `(a: T, b: T) => number` | — | **Required.** Comparator for sort order. Return negative if `a` comes before `b`, positive if after, `0` if equal. Used by `upsert()` to place a row. Has to order rows exactly as `fetchItems` returns them — see [Matching the Server's Order](#matching-the-servers-order). |
+| `tieBreak` | `'asc' \| 'desc' \| ((a: T, b: T) => number)` | — | Order of rows that `compare` treats as equal: by `getItemId` in the given direction, or by a comparator of its own. Has to match the last `ORDER BY` term of the server. See [Matching the Server's Order](#matching-the-servers-order). |
 | `fetchItems` | `(offset: number, limit: number) => Promise<{ items: T[]; total: number }>` | — | **Required.** Fetches a page of data from the server. Must return the items for the requested range and the total count. See [Suspense Behavior](#suspense-behavior). |
-| `fetchCount` | `() => Promise<number>` | — | Optional. Fetches just the total count. Called (debounced, 150 ms) when an `upsert` arrives for an unknown ID, and on every `remove`. See [fetchCount Debouncing](#fetchcount-debouncing). |
+| `fetchCount` | `() => Promise<number>` | — | Optional. Fetches just the total count. Called (debounced, 150 ms) after an `upsert` that adds a row or cannot place one, and on every `remove`. See [fetchCount Debouncing](#fetchcount-debouncing). |
+| `eventLag` | `number` | `250` | Longest time, in milliseconds, a pushed change may arrive after a page or count response that already contains it. `0` turns the check off. See [Changes That Race With a Fetch](#changes-that-race-with-a-fetch). |
 
 ## TableCache (Return Value)
 
@@ -79,7 +81,7 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 | `totalCount` | `number` | Current total count. Updated by fetch results and by `upsert`/`remove` mutations. |
 | `getItem` | `(index: number) => T \| undefined` | Returns the item at the given absolute index, or `undefined` if the page containing that index hasn't been fetched yet. |
 | `onRangeChange` | `(range: { start: number; end: number }) => void` | Pass this directly to `VirtualTable`'s `onRangeChange` prop. Triggers page fetches for any unfetched pages within the range. |
-| `upsert` | `(item: T) => void` | Insert or update an item with surgical cache modification. See [Upsert Behavior](#upsert-behavior). |
+| `upsert` | `(item: T) => void` | Insert, update or move an item with surgical cache modification. See [Upsert Behavior](#upsert-behavior). |
 | `remove` | `(id: string) => void` | Remove an item by ID with surgical cache adjustment and immediate scroll correction. See [Remove Behavior](#remove-behavior). |
 | `reset` | `() => void` | Clear all cached pages. See [Reset Behavior](#reset-behavior). |
 | `loading` | `boolean` | `true` when a scroll-triggered page fetch is in-flight. `false` during the initial Suspense-suspended fetch. Use this to show a loading indicator in the header or footer. |
@@ -107,32 +109,83 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
   screen while the new dataset suspends); anything older is dropped.
 </Aside>
 
+## Matching the Server's Order
+
+`upsert()` places rows with `compare`, so the comparator has to order rows exactly as `fetchItems` returns them. That includes the tiebreaker: a server that sorts by `status` returns the rows with the same status in *some* order, and the cache has to know which.
+
+- Make the server's order total — end every `ORDER BY` with a unique column, usually the ID. Without it, not even the page boundaries are stable between two requests.
+- Tell the cache about it with `tieBreak`. `'asc'` and `'desc'` order equal rows by `getItemId`, compared as strings by code unit — the order of a `uuid` column, or of a text column with a binary collation. For anything else, such as numeric IDs, pass a comparator.
+
+```typescript
+const cache = useTableCache(['tasks', sortField, sortDir], {
+  // ...
+  compare: (a, b) => compareBy(sortField, sortDir, a, b),
+  // ORDER BY <sortField> <sortDir>, id <sortDir>
+  tieBreak: sortDir === 'ASC' ? 'asc' : 'desc',
+})
+```
+
+There is no default, because the cache cannot know the server's direction. Two different rows that compare as equal have no position the cache can derive; a pushed row is then placed before its equals, which is only right by accident.
+
+<Aside type="note">
+  In development the cache checks every fetched page against the comparator. It
+  warns once if a page is not in `compare` order — the usual cause is a collation
+  that sorts differently from JavaScript, e.g. `localeCompare` against a binary
+  `ORDER BY` — and once if two different rows compare as equal.
+</Aside>
+
 ## Upsert Behavior
 
-`upsert(item)` handles six cases:
+`upsert(item)` puts the row where `compare` says it belongs. What that takes depends on what the cache holds:
 
-1. **Item exists on a cached page** — The item is updated **in-place** at its current position. No position change, no `totalCount` change.
+1. **The row is on a cached page and still sorts between its neighbours** — It is replaced **in place**. No `totalCount` change, no scroll correction.
 
-2. **Item ID is known but on a non-cached page** — The item is **skipped**. The cache has seen this ID in a previous fetch but the page has since been evicted or was never loaded. No action is taken because the server already has the correct data for that page.
+2. **The row is on a cached page but now sorts somewhere else** — It is taken out and placed again: the pages behind its old position are pulled up, the pages behind its new one shifted down. `totalCount` does not change. If the new position lies outside the cached rows, the row is only taken out — the server has it on a page the cache does not hold.
 
-3. **Unknown ID, sorts within a cached page** — The item is inserted at the correct sorted position using `compare`. Subsequent contiguous pages are **surgically shifted**: the last item is popped from each page and unshifted onto the next, preserving page boundaries without re-fetching. `totalCount` is incremented by 1 immediately. If `fetchCount` is provided, a debounced server call corrects any accumulated drift.
+3. **The row is not on a cached page and sorts within the cached rows** — It is inserted at its sorted position and the pages behind it are **surgically shifted**: the last item is popped from each page and unshifted onto the next. This covers an unknown ID, an ID the cache has seen on a page it no longer holds, and a removed ID that re-enters the result set. `totalCount` is incremented by 1 for an unknown or removed ID and left alone for a known one; `fetchCount` is queried either way.
 
-4. **Unknown ID, sorts before first cached item** — The item is **not inserted** into the cache. `pendingAboveCount` is incremented (the item is above the viewport). `fetchCount` is queried. Scroll correction is applied when the count response arrives.
+4. **The row sorts into a gap between cached pages** — The cache cannot know its exact position. It is shown at the head of the next cached page, so the rows behind it keep their new offsets, and that page is marked [stale](#stale-pages) and refetched.
 
-5. **Unknown ID, sorts after last cached item** — The item is **not inserted**. `fetchCount` is queried to update the total. No scroll correction is needed.
+5. **The row sorts after the cached rows** — It is **not inserted**; `fetchCount` is queried to update the total. Without `fetchCount`, `totalCount` is incremented by 1 for an unknown or removed ID. The exception is a cache that holds every row up to the end of the dataset: there the row is appended.
 
-6. **Unknown ID, sorts between non-contiguous cached pages** — The item falls in a gap and is **not inserted**. `fetchCount` is queried. If the item sorts before the visible range, `pendingAboveCount` is incremented for later scroll correction.
+In cases 3–5 the cache cannot tell a row that entered the result set from one that changed on a page it does not hold. If it was the latter, the row left a position the cache cannot see, and every cached page beyond the first gap may have moved up by one. Those pages are marked [stale](#stale-pages) — unless the cache holds every row, in which case it knows the row came from nowhere else.
+
+An insert at or above the first visible row applies an **immediate scroll correction** of `rowHeight + rowGap`; a move combines the correction of a removal with that of an insert.
 
 <Aside type="tip">
-  Cases 1–2 make `upsert` safe to call with every real-time subscription event — updates to distant, non-visible items are essentially free. Cases 4–6 defer to the server, avoiding speculative insertions that could drift.
+  `upsert` is safe to call with every real-time subscription event. A change that
+  leaves a row between its neighbours costs nothing, and whatever the cache
+  cannot place with certainty is settled by a refetch of the visible pages
+  rather than guessed.
 </Aside>
+
+## Stale Pages
+
+A page whose rows the cache can no longer vouch for is marked **stale** instead of being dropped:
+
+- It keeps rendering, so the table does not flash skeleton rows.
+- Nothing is derived from it: positions for `upsert` and `remove` come from the other pages only.
+- It is refetched while it is visible, or when it is scrolled into view.
+
+A page response that an `upsert` or `remove` overtook is treated the same way. It was requested before the change, so it may show the rows as they were: it is used only to fill a page the cache does not hold in full, and the page is fetched again.
+
+## Changes That Race With a Fetch
+
+A pushed change and a page or count response travel separately. A response can therefore already contain a change that is pushed only afterwards — and applying it a second time would shift the rows of that page twice, or count a removal twice.
+
+`eventLag` is the longest a pushed change may trail a response that already contains it (default: `250` ms):
+
+- A page that settled within that window is not used to derive positions when a change arrives that moves rows or touches one of its own. It is treated as [stale](#stale-pages): rendered, and refetched.
+- A `totalCount` that settled within that window is not decremented again by a `remove`; `fetchCount` is queried instead.
+
+Once a response is older than `eventLag`, changes are applied to it without a request. A larger value therefore costs refetches, never correctness; a value that is too small lets a late change be applied twice until the page is fetched again. Set it to `0` only if changes are never pushed after a response that contains them.
 
 ## Remove Behavior
 
 `remove(id)` performs surgical cache adjustment:
 
 1. The item's ID is marked as removed in the `knownIds` tracking map. It stays there as a **tombstone**, so a repeated `remove(id)` returns immediately — `upsert` clears it if the item ever re-enters the result set.
-2. If the item is on a cached page, it is spliced out and subsequent contiguous pages are **surgically pulled**: the first item from each next page fills the gap. The last contiguous page shrinks by one.
+2. If the item is on a cached page, it is spliced out and subsequent contiguous pages are **surgically pulled**: the first item from each next page fills the gap. The last contiguous page shrinks by one and is refilled by a fetch while visible. If the item is not on a page the cache can vouch for, the cached pages beyond the first gap are marked [stale](#stale-pages), because their rows may have moved up by one.
 3. `totalCount` is adjusted according to what the cache knows about the ID — see below.
 4. If the item was **above the viewport** — either on a cached page before the visible range, or its last-known page index (from `knownIds`) is before the visible range — an **immediate scroll correction** of `-(rowHeight + rowGap)` is applied to prevent layout shift.
 
@@ -140,9 +193,12 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 
 | What the cache knows about the ID | Effect on `totalCount` |
 |---|---|
-| Seen in a fetched page, or added by a previous `upsert` | Decremented by 1 (clamped to 0), then reconciled by a debounced `fetchCount` call. |
+| Seen in a fetched page, or placed by a previous `upsert` | Decremented by 1 (clamped to 0), then reconciled by a debounced `fetchCount` call. |
+| Pushed by a previous `upsert` that could not place it | With `fetchCount`: unchanged, `fetchCount` is queried — its arrival was left to the server, so the count may not include it yet. Without: decremented by 1. |
 | Never seen | `fetchCount` is queried and its answer replaces the count. Without `fetchCount`, decremented by 1. |
 | Already removed | Unchanged — the call is a no-op. |
+
+Whatever the cache knows about the ID, a count that settled within [`eventLag`](#changes-that-race-with-a-fetch) is not decremented: it may already be without the row, so `fetchCount` is queried instead.
 
 <Aside type="caution">
   An unknown ID is ambiguous: it may be an item on a page the cache never fetched — the count really did drop — or an ID that was never in this result set at all, e.g. a subscription pushing a change the filter excludes. Decrementing in the second case hides a row the cache still holds, because `totalCount` decides how many of the cached rows the table renders. Deferring to the server is correct for both, which is why `fetchCount` is strongly recommended for any table fed by a subscription.
@@ -161,13 +217,10 @@ Use `reset()` when the underlying data has changed in a way that can't be expres
 
 ## fetchCount Debouncing
 
-When `fetchCount` is provided, the cache schedules a debounced call to `fetchCount()` with a **150 ms** delay — when an unknown item arrives via `upsert`, and on every `remove` (to settle an unknown ID, or to correct drift after a known one). If another mutation arrives within that window, the timer is reset. This prevents a burst of real-time events from triggering many redundant count queries.
+When `fetchCount` is provided, the cache schedules a debounced call to `fetchCount()` with a **150 ms** delay — after an `upsert` that adds a row or cannot place one, and on every `remove`. If another such mutation arrives within that window, the timer is reset. This prevents a burst of real-time events from triggering many redundant count queries.
 
-When the count response arrives, the cache:
+When the count response arrives, the cache replaces `totalCount` with the server's count. A response is discarded if a later mutation has asked for the count in the meantime: it may be from before that mutation, and the request it scheduled is the one to wait for. A count that grew can leave the last cached page short of rows; it is then refilled by a fetch.
 
-1. Replaces the optimistic `totalCount` with the authoritative server count.
-2. Computes `aboveAdjustment = Math.min(pendingAboveCount, Math.max(0, countDelta))` — how many of the pending above-viewport items actually changed the count.
-3. Resets `pendingAboveCount` to 0.
-4. Calls `scrollBy(aboveAdjustment * (rowHeight + rowGap))` on the VirtualTable handle to keep visible content stable.
+Scroll correction does not wait for the count. `upsert` and `remove` apply it immediately, for the rows they actually moved.
 
 If `fetchCount` is not provided, the cache falls back to adjusting `totalCount` by 1 per new or removed item. This is simpler but may drift if items are frequently inserted on pages the cache hasn't loaded, or if removals arrive for IDs it has never seen.

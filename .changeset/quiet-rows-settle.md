@@ -1,5 +1,5 @@
 ---
-'@requence/table': patch
+'@requence/table': minor
 ---
 
 Fix the ways `useTableCache` could show pushed rows in the wrong position.
@@ -40,10 +40,35 @@ until the next `reset()`.
 Pages whose rows can no longer be vouched for are kept and rendered, but marked
 stale: nothing is derived from them, and they are refetched while visible.
 
+**Changes that race with a fetch.** A pushed change and a page or count response
+travel separately, so a response can already contain a change that is pushed
+only afterwards. Applying it a second time showed a row twice, or counted a
+removal twice. The new `eventLag` option (milliseconds, default `250`) is the
+longest a pushed change may trail a response that already contains it:
+
+- A page that settled within that window is not used to derive positions when a
+  change arrives that moves rows or touches one of its rows. It keeps rendering
+  and is refetched.
+- A `totalCount` that settled within that window is not adjusted again by a
+  removal.
+- A count response that a later count request overtook is discarded.
+- Rows the cache cannot place yet are left to `fetchCount` instead of being
+  counted twice.
+
+Set `eventLag` to `0` if changes are never pushed after a response that contains
+them. A larger value costs refetches, never correctness.
+
+`useTableCache` now has a test suite (`bun test`): one scenario per error above,
+the races, and random histories checked against a simulated server.
+
 `compare` has to order rows exactly as `fetchItems` returns them, tiebreaker
 included — that part the cache cannot repair. In development it now checks every
 fetched page against the comparator and warns once if a page is out of order, and
 once if two different rows compare as equal.
+
+**Tiebreaker.** The new `tieBreak` option orders the rows `compare` treats as
+equal: `'asc'` or `'desc'` by `getItemId`, or a comparator of its own. It has to
+match the last `ORDER BY` term of the server, so there is no default.
 
 The scroll correction for rows that sorted above every cached page is gone with
 the branch it belonged to: page 0 is always cached, so it could not be reached.
