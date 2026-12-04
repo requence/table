@@ -1,5 +1,132 @@
 # @requence/table
 
+## 1.3.0
+
+### Minor Changes
+
+- 9e8f715: Make long, live tables cheaper to scroll and to keep up to date.
+
+  **Rendering**
+
+  - Rows are memoized. A scroll renders the rows that come into view, not the
+    ones that stay; the render function of `VirtualTable.Body` runs again for a
+    visible row only when `VirtualTable` is rendered by its parent.
+  - Rows can be keyed by item. The new `getRowKey` prop of `VirtualTable` gives a
+    row a stable key, so it keeps its DOM node and local state when rows are
+    inserted or removed above it. `useTableCache` returns one, and `{...cache}`
+    wires it up.
+  - `upsert()` and `remove()` render once per animation frame instead of once per
+    call, and not at all when neither a visible row, `totalCount` nor `loading`
+    changed.
+  - `upsert()` and `remove()` look a row up on the page it was last placed on
+    instead of searching every cached page.
+
+  **Fetching**
+
+  - `fetchItems` receives `{ signal }` as a third argument. The signal is aborted
+    when the page was scrolled away before the response arrived, on `reset()` and
+    on unmount. Using it is optional.
+  - While the rows pass faster than a viewport-load per 100 ms, no page is
+    requested; the visible pages are requested once the scrolling settles.
+  - A page request that fails no longer leaves the page marked as loading for
+    good. The page is requested again the next time it is on screen during a
+    scroll or a pushed change. The rejection still surfaces as an unhandled
+    rejection.
+  - `upsert(item, { total })` and `remove(id, { total })` take the row count from
+    the event and skip the `fetchCount` request. `MutationOptions` is exported.
+  - The new `maxPages` option releases the pages furthest from the viewport once
+    more than that many are cached. It defaults to `Infinity`: released pages
+    leave gaps, and visible pages behind a gap are refetched rather than shifted
+    when a row is pushed.
+
+  **Very long tables**
+
+  - The body of `VirtualTable` is at most 15 million pixels tall. Beyond that the
+    scroll position is scaled, so every row can be reached where browsers used to
+    cut the table off. Scrolling is proportionally coarser there, and scroll
+    correction approximate. `scrollTop`, `scrollTo`, `scrollBy` and `onScroll`
+    keep working in the dataset's pixels.
+
+  **Worth knowing when upgrading**
+
+  - A test that asserts on the DOM right after `upsert()` or `remove()` has to
+    wait for the next animation frame.
+  - Code that builds a `TableCache` object by hand, such as a mock, needs a
+    `getRowKey`.
+  - A render function that reads from a mutable store of its own has to make sure
+    a change re-renders the component that renders `VirtualTable`.
+
+- d9ab2b9: Fix the ways `useTableCache` could show pushed rows in the wrong position.
+
+  The cache keeps rows in page slots addressed by offset, and every pushed change
+  moves offsets. Several of those moves were not followed through, so a list kept
+  live by a subscription could show a row in the wrong place, twice, or not at all
+  until the next `reset()`.
+
+  - **A changed row is moved.** `upsert()` replaced a cached row in place whatever
+    its new sort key was. It now stays in place only while it still sorts between
+    its neighbours; otherwise it is taken out and placed again, with the same
+    scroll correction as a removal followed by an insert.
+  - **A change to a row on a page that is not cached is no longer dropped.** It
+    was ignored outright, so a row that now sorts into the cached rows never
+    appeared there. It is placed if it sorts within them, and because the row
+    left a position the cache cannot see, cached pages beyond the first gap are
+    refetched rather than trusted. The same holds for a removal of such a row.
+  - **A row that sorts into a gap between cached pages is no longer taken for the
+    first row of the next page.** It was inserted there as if that were its
+    position, and showed up a second time once the pages in between were loaded.
+    It is still shown there, so the rows behind it keep their new offsets, but the
+    page is marked stale and refetched.
+  - **A page response that a mutation overtook no longer overwrites the cache.**
+    A fetch started before an `upsert()`/`remove()` used to replace a page the
+    cache had already corrected, with the rows from before the change. Such a
+    response is now only used to fill a page the cache does not hold in full, and
+    the page is fetched again either way.
+  - **A short page in the middle of the cache no longer hides a shift.** An insert
+    that ended in a page with room left the pages behind it untouched, although
+    the row that moved on was one the cache never held; a removal appended the
+    next page's first row to a page that was already missing rows.
+  - **The end of the dataset is recognised by rows, not by page index.** A last
+    page that was short of rows counted as complete and was never refilled, and a
+    `totalCount` that did not yet include rows left to `fetchCount` let the cache
+    append behind a row that was not the last one.
+
+  Pages whose rows can no longer be vouched for are kept and rendered, but marked
+  stale: nothing is derived from them, and they are refetched while visible.
+
+  **Changes that race with a fetch.** A pushed change and a page or count response
+  travel separately, so a response can already contain a change that is pushed
+  only afterwards. Applying it a second time showed a row twice, or counted a
+  removal twice. The new `eventLag` option (milliseconds, default `250`) is the
+  longest a pushed change may trail a response that already contains it:
+
+  - A page that settled within that window is not used to derive positions when a
+    change arrives that moves rows or touches one of its rows. It keeps rendering
+    and is refetched.
+  - A `totalCount` that settled within that window is not adjusted again by a
+    removal.
+  - A count response that a later count request overtook is discarded.
+  - Rows the cache cannot place yet are left to `fetchCount` instead of being
+    counted twice.
+
+  Set `eventLag` to `0` if changes are never pushed after a response that contains
+  them. A larger value costs refetches, never correctness.
+
+  `useTableCache` now has a test suite (`bun test`): one scenario per error above,
+  the races, and random histories checked against a simulated server.
+
+  `compare` has to order rows exactly as `fetchItems` returns them, tiebreaker
+  included — that part the cache cannot repair. In development it now checks every
+  fetched page against the comparator and warns once if a page is out of order, and
+  once if two different rows compare as equal.
+
+  **Tiebreaker.** The new `tieBreak` option orders the rows `compare` treats as
+  equal: `'asc'` or `'desc'` by `getItemId`, or a comparator of its own. It has to
+  match the last `ORDER BY` term of the server, so there is no default.
+
+  The scroll correction for rows that sorted above every cached page is gone with
+  the branch it belonged to: page 0 is always cached, so it could not be reached.
+
 ## 1.2.0
 
 ### Minor Changes
