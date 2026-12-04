@@ -17,6 +17,13 @@ export interface UseTableCacheOptions<T> {
    * Comparator for sort order. Used by `upsert()` to place subscription
    * items at the correct position within cached pages.
    * Return negative if a comes before b, positive if after, 0 if equal.
+   *
+   * It has to order rows exactly as `fetchItems` returns them, tiebreaker
+   * included: where the server breaks ties (say on the ID, in the sort
+   * direction), so must this. Two different rows comparing as 0 have no
+   * position the cache can derive, so a new one is placed before its equals,
+   * which is only right by accident. In development the cache checks every
+   * fetched page against the comparator and warns once when they disagree.
    */
   compare: (a: T, b: T) => number
   /**
@@ -70,13 +77,18 @@ export interface TableCache<T> {
    */
   onRangeChange: (range: { start: number; end: number }) => void
   /**
-   * Upsert an item: if an item with the same ID already exists in a cached
-   * page it is updated in-place (no position change, no totalCount change).
-   * If the ID is known from a previous fetch but not on a cached page,
-   * the item is ignored (it's an update to a non-visible item).
-   * Otherwise the item is handled based on where it sorts relative to
-   * cached pages — inserted surgically within, or deferred to the server
-   * if it falls outside the cached range.
+   * Upsert an item.
+   * • On a cached page: replaced in place while it still sorts where it
+   *   stands, otherwise moved to its new position (no totalCount change).
+   * • Known from a previous fetch but not on a cached page: placed if it now
+   *   sorts within the cached rows; cached pages its old position may have
+   *   shifted are refetched.
+   * • New to the result set: inserted where it sorts within the cached rows,
+   *   or deferred to the server if it falls outside them.
+   *
+   * A row whose position cannot be derived — it sorts into a gap between
+   * cached pages — is shown at the head of the next cached page and that page
+   * is refetched.
    */
   upsert: (item: T) => void
   /**
@@ -140,11 +152,52 @@ interface CacheState<T> {
   /** Last visible range reported by onRangeChange, used for scroll correction decisions */
   lastVisibleRange: { start: number; end: number } | null
   /**
-   * Number of upsert events where the item sorted above all cached pages.
-   * Reset when the debounced fetchCount response arrives and scroll
-   * correction is applied.
+   * Pages whose rows may no longer sit at the offsets the server has them at:
+   * a row was placed by guess, or a row the cache does not hold moved or left
+   * somewhere above them. They keep rendering what they have and are refetched
+   * while visible (`fetchPage` ignores its "already complete" guards for them).
+   *
+   * Until then nothing is derived from them. A position is only ever worked
+   * out against pages that are not stale; a stale page counts as a gap.
    */
-  pendingAboveCount: number
+  stale: Set<number>
+  /**
+   * In-flight pages a mutation has overtaken. Their response describes offsets
+   * from before (or halfway through) that mutation, so it cannot be trusted to
+   * replace what the cache has worked out since.
+   */
+  dirtyInflight: Set<number>
+  /**
+   * Rows that entered the result set outside the cached rows while `fetchCount`
+   * is in charge of the count: `totalCount` does not include them until the
+   * server answers. Until then the dataset is at least this much longer than
+   * `totalCount` says, which matters wherever the cache asks itself whether
+   * its last row is the dataset's last row.
+   */
+  uncounted: number
+  /** Development only: the "page is not in `compare` order" warning was issued */
+  warnedUnsorted: boolean
+  /** Development only: the "`compare` leaves ties" warning was issued */
+  warnedTies: boolean
+}
+
+/** What a mutation asks of the hook once the pages are rearranged. */
+interface MutationOutcome {
+  /** Rows to scroll by so the rows on screen stay where they are */
+  scrollRows: number
+  /** Whether the server count is worth asking for */
+  recount: boolean
+}
+
+/** Where a row sorts among the cached rows. */
+interface Placement {
+  pageIndex: number
+  idx: number
+  /**
+   * false when the row sorts before the first row of a page whose predecessor
+   * is not cached: it belongs either right there or anywhere in the gap.
+   */
+  exact: boolean
 }
 
 /* ── The cache lives per hook instance ───────────────────────── */
@@ -180,11 +233,16 @@ function createCacheState<T>(
     knownIds: new Map(),
     fetchCountTimer: null,
     lastVisibleRange: null,
-    pendingAboveCount: 0,
+    stale: new Set(),
+    dirtyInflight: new Set(),
+    uncounted: 0,
+    warnedUnsorted: false,
+    warnedTies: false,
   }
   for (const item of firstPage.items) {
     state.knownIds.set(options.getItemId(item), 0)
   }
+  warnIfUnsorted(state, firstPage.items)
   return state
 }
 
@@ -339,18 +397,6 @@ export function useTableCache<T>(
   } = options
   const rowStride = rowHeight + rowGap
 
-  // ── Stable wrappers for user-supplied option functions ────────
-  // Use refs instead of useEffectEvent because these functions may be
-  // called during the render phase (e.g. via urql's useState updater
-  // in subscription handlers). useEffectEvent throws when called
-  // during rendering.
-  const getItemIdRef = useRef(getItemId)
-  getItemIdRef.current = getItemId
-  const stableGetItemId = useCallback((item: T) => getItemIdRef.current(item), [])
-  const compareRef = useRef(compare)
-  compareRef.current = compare
-  const stableCompare = useCallback((a: T, b: T) => compareRef.current(a, b), [])
-
   const [, forceRender] = useState(0)
   const [iteration, setIteration] = useState(0)
   const rerender = useCallback(() => {
@@ -433,6 +479,7 @@ export function useTableCache<T>(
         c.pages.set(0, result.items)
         c.totalCount = result.total
         c.inflight.delete(0)
+        c.dirtyInflight.delete(0)
         for (const item of result.items) {
           c.knownIds.set(c.getItemId(item), 0)
         }
@@ -500,6 +547,10 @@ export function useTableCache<T>(
     [states],
   )
 
+  // `fetchPage` and `fetchVisibleRange` call each other: a response that a
+  // mutation overtook has to be asked for again. The ref breaks the cycle.
+  const fetchVisibleRangeRef = useRef<() => void>(() => {})
+
   // ── Fetch a page (non-blocking, for scroll-triggered loads) ────
   const fetchPage = useCallback(
     (pageIndex: number) => {
@@ -509,13 +560,16 @@ export function useTableCache<T>(
       }
 
       const existingPage = c.pages.get(pageIndex)
-      if (existingPage) {
+      // A stale page is refetched however complete it looks.
+      if (existingPage && !c.stale.has(pageIndex)) {
         // Full page — already fetched
         if (existingPage.length >= pageSize) {
           return
         }
-        // Legitimate last page of the dataset — no more items to fetch
-        if (pageIndex * pageSize + pageSize > c.totalCount) {
+        // Last page of the dataset, holding every row up to its end — no more
+        // items to fetch. A last page that is short of that is not done: a
+        // row that moved out of the cached rows leaves it one behind.
+        if (pageIndex * pageSize + existingPage.length >= c.totalCount) {
           return
         }
       }
@@ -525,13 +579,12 @@ export function useTableCache<T>(
 
       c.fetchItems(offset, pageSize).then((result) => {
         if (cacheRef.current === c) {
-          c.pages.set(pageIndex, result.items)
-          c.totalCount = result.total
-          c.inflight.delete(pageIndex)
-          for (const item of result.items) {
-            c.knownIds.set(c.getItemId(item), pageIndex)
-          }
+          const overtaken = settlePage(c, pageIndex, result, pageSize)
           rerender()
+          if (overtaken) {
+            // Still stale; ask again if it is still on screen.
+            fetchVisibleRangeRef.current()
+          }
         }
       })
     },
@@ -575,6 +628,7 @@ export function useTableCache<T>(
       fetchPage(p)
     }
   }, [pageSize, fetchPage])
+  fetchVisibleRangeRef.current = fetchVisibleRange
 
   // ── onRangeChange ─────────────────────────────────────────────
   const onRangeChange = useCallback(
@@ -600,221 +654,44 @@ export function useTableCache<T>(
       const current = cacheRef.current
       current.fetchCountTimer = null
 
-      const oldCount = current.totalCount
-      const pending = current.pendingAboveCount
+      // Rows left to this count when it was asked for. Ones that arrive while
+      // it is in flight may or may not be in the answer, so they stay open.
+      const covered = current.uncounted
 
       current.fetchCount?.().then((total) => {
         if (cacheRef.current === current) {
-          const countDelta = total - oldCount
-          // Cap scroll correction at pendingAboveCount — some of
-          // the delta may be from items inserted below the viewport.
-          const aboveAdjustment = Math.min(pending, Math.max(0, countDelta))
-
-          current.pendingAboveCount = 0
           current.totalCount = total
-
-          if (aboveAdjustment > 0) {
-            tableRef.current?.scrollBy(aboveAdjustment * rowStride)
-          }
-
+          current.uncounted = Math.max(0, current.uncounted - covered)
           rerender()
+          // A higher count can turn a last page that looked complete into
+          // one that is short of rows.
+          fetchVisibleRangeRef.current()
         }
       })
     }, 150)
-  }, [rerender, rowStride])
+  }, [rerender])
 
-  // ── upsert (sort-aware insert or in-place update) ──────────────
+  // ── upsert (sort-aware insert, move or in-place update) ────────
   const upsert = useCallback(
     (item: T) => {
       const c = cacheRef.current
-      const id = stableGetItemId(item)
+      const scrollTop = tableRef.current?.scrollTop ?? 0
+      // Use scrollTop (not visibleRange which includes overscan).
+      const firstVisibleRow = Math.floor(scrollTop / rowStride)
 
-      // ── Case 1: existing item on cached page → update in-place
-      for (const [, page] of c.pages) {
-        const idx = page.findIndex((p) => stableGetItemId(p) === id)
-        if (idx !== -1) {
-          page[idx] = item
-          rerender()
-          return
-        }
+      const outcome = applyUpsert(c, item, pageSize, firstVisibleRow)
+
+      if (outcome.scrollRows !== 0) {
+        tableRef.current?.scrollBy(outcome.scrollRows * rowStride)
+      }
+      if (outcome.recount) {
+        debouncedFetchCount()
       }
 
-      // ── Case 2: known ID on a non-cached page → skip
-      // A tombstoned ID is not known: the item left the set and is now
-      // re-entering it, so it counts as new below.
-      const knownPage = c.knownIds.get(id)
-      if (knownPage !== undefined && knownPage !== PAGE_REMOVED) {
-        return
-      }
-
-      // ── Unknown ID → genuinely new to this result set ──────────
-      c.knownIds.set(id, PAGE_UNPLACED)
-
-      const sortedPageIndices = [...c.pages.keys()].sort((a, b) => a - b)
-
-      if (sortedPageIndices.length === 0) {
-        // No cached pages at all — just query count
-        if (c.fetchCount) {
-          debouncedFetchCount()
-        } else {
-          c.totalCount += 1
-        }
-        rerender()
-        return
-      }
-
-      const firstPageIndex = sortedPageIndices[0]
-      const lastPageIndex = sortedPageIndices[sortedPageIndices.length - 1]
-      const firstPage = c.pages.get(firstPageIndex)!
-      const lastPage = c.pages.get(lastPageIndex)!
-
-      // ── Case 4: sorts before first cached item AND there are
-      //    uncached pages before it → item is above viewport
-      if (
-        firstPageIndex > 0 &&
-        firstPage.length > 0 &&
-        stableCompare(item, firstPage[0]) < 0
-      ) {
-        c.pendingAboveCount++
-        if (c.fetchCount) {
-          debouncedFetchCount()
-        } else {
-          c.totalCount += 1
-          // Without fetchCount, apply scroll correction immediately
-          tableRef.current?.scrollBy(rowStride)
-        }
-        rerender()
-        return
-      }
-
-      // ── Case 5: sorts after last cached item
-      if (
-        lastPage.length > 0 &&
-        stableCompare(item, lastPage[lastPage.length - 1]) > 0
-      ) {
-        // Check if the last cached page is the terminal page of the
-        // dataset. If so, append directly — there are no unseen items
-        // between the last cached item and the new one.
-        const isTerminalPage =
-          lastPageIndex * pageSize + lastPage.length >= c.totalCount
-
-        if (isTerminalPage) {
-          lastPage.push(item)
-          c.knownIds.set(id, lastPageIndex)
-          surgicalShift(c, lastPageIndex, pageSize)
-          c.totalCount += 1
-
-          if (c.fetchCount) {
-            debouncedFetchCount()
-          }
-        } else {
-          // Not the terminal page → item is below viewport, defer
-          if (c.fetchCount) {
-            debouncedFetchCount()
-          } else {
-            c.totalCount += 1
-          }
-        }
-
-        rerender()
-        return
-      }
-
-      // ── Case 3 / 6: try to insert within a cached page ─────────
-      let inserted = false
-      let insertedAtIndex: number | null = null
-
-      for (const pageIndex of sortedPageIndices) {
-        const page = c.pages.get(pageIndex)!
-        if (page.length === 0) {
-          // Empty page (e.g. 0→1 transition) — insert directly
-          page.push(item)
-          c.knownIds.set(id, pageIndex)
-          insertedAtIndex = pageIndex * pageSize
-          inserted = true
-          break
-        }
-
-        const firstItem = page[0]
-        const lastItem = page[page.length - 1]
-
-        // Item sorts before first item of this page
-        if (stableCompare(item, firstItem) <= 0) {
-          page.unshift(item)
-          c.knownIds.set(id, pageIndex)
-          surgicalShift(c, pageIndex, pageSize)
-          insertedAtIndex = pageIndex * pageSize
-          inserted = true
-          break
-        }
-
-        // Item sorts within this page
-        if (stableCompare(item, lastItem) <= 0) {
-          // Binary search for insertion point
-          let lo = 0
-          let hi = page.length
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1
-            if (stableCompare(item, page[mid]) <= 0) {
-              hi = mid
-            } else {
-              lo = mid + 1
-            }
-          }
-          page.splice(lo, 0, item)
-          c.knownIds.set(id, pageIndex)
-          surgicalShift(c, pageIndex, pageSize)
-          insertedAtIndex = pageIndex * pageSize + lo
-          inserted = true
-          break
-        }
-      }
-
-      if (inserted) {
-        // ── Case 3: definitively new, increment immediately
-        c.totalCount += 1
-
-        // Scroll correction: if the insert is at or above the first
-        // visible row, the visible content shifted down by 1 position.
-        // Use scrollTop (not visibleRange which includes overscan).
-        const scrollTop = tableRef.current?.scrollTop ?? 0
-        const firstVisibleRow = Math.floor(scrollTop / rowStride)
-        if (insertedAtIndex !== null && insertedAtIndex <= firstVisibleRow) {
-          tableRef.current?.scrollBy(rowStride)
-        }
-
-        // Trigger debounced fetchCount for drift correction
-        if (c.fetchCount) {
-          debouncedFetchCount()
-        }
-
-        // Self-heal: surgicalShift invalidates the pages past a gap;
-        // if any of them were visible, refill without waiting for a
-        // scroll-triggered onRangeChange.
-        fetchVisibleRange()
-      } else {
-        // ── Case 6: falls in a gap between cached pages
-        // Determine if above or below visible range for scroll correction
-        const visibleStart = c.lastVisibleRange?.start ?? 0
-        const firstVisiblePage = Math.floor(visibleStart / pageSize)
-
-        // Check if the item would be above the visible range
-        // by checking against the first visible page's first item
-        const firstVisiblePageData = c.pages.get(firstVisiblePage)
-        if (
-          firstVisiblePageData &&
-          firstVisiblePageData.length > 0 &&
-          stableCompare(item, firstVisiblePageData[0]) < 0
-        ) {
-          c.pendingAboveCount++
-        }
-
-        if (c.fetchCount) {
-          debouncedFetchCount()
-        } else {
-          c.totalCount += 1
-        }
-      }
+      // Self-heal: a shift that hits a gap drops the pages past it, and a row
+      // placed by guess leaves its page stale; refill whatever of that is
+      // visible without waiting for a scroll-triggered onRangeChange.
+      fetchVisibleRange()
 
       rerender()
     },
@@ -825,63 +702,20 @@ export function useTableCache<T>(
   const remove = useCallback(
     (id: string) => {
       const c = cacheRef.current
-      const lastKnownPage = c.knownIds.get(id)
+      const scrollTop = tableRef.current?.scrollTop ?? 0
+      // Use scrollTop (not visibleRange which includes overscan).
+      const firstVisibleRow = Math.floor(scrollTop / rowStride)
 
-      // Already gone. A second removal of the same ID would shrink the table
-      // by one more row than actually left it — the rows are still cached, so
-      // the count is what decides how many of them the table renders.
-      if (lastKnownPage === PAGE_REMOVED) {
+      const outcome = applyRemove(c, id, pageSize, firstVisibleRow)
+      if (!outcome) {
         return
       }
 
-      c.knownIds.set(id, PAGE_REMOVED)
-
-      let removedAbsoluteIndex: number | null = null
-
-      for (const [pageIndex, page] of c.pages) {
-        const idx = page.findIndex((item) => stableGetItemId(item) === id)
-        if (idx !== -1) {
-          removedAbsoluteIndex = pageIndex * pageSize + idx
-          page.splice(idx, 1)
-          surgicalPull(c, pageIndex, pageSize)
-          break
-        }
+      if (outcome.scrollRows !== 0) {
+        tableRef.current?.scrollBy(outcome.scrollRows * rowStride)
       }
-
-      if (lastKnownPage !== undefined) {
-        // Seen in this result set → the count is definitively one lower.
-        c.totalCount = Math.max(0, c.totalCount - 1)
-        // Drift correction, as after a definitive insert in upsert().
-        if (c.fetchCount) {
-          debouncedFetchCount()
-        }
-      } else if (c.fetchCount) {
-        // Never seen: either an item on a never-fetched page (the count really
-        // did drop) or an ID that was never in this filtered result set — a
-        // subscription pushing changes the filter would have excluded. The
-        // cache cannot tell them apart, and decrementing on the second case
-        // hides a row it still holds, so let the server settle it.
+      if (outcome.recount) {
         debouncedFetchCount()
-      } else {
-        c.totalCount = Math.max(0, c.totalCount - 1)
-      }
-
-      // ── Scroll correction: was the item at or above the viewport?
-      // Use scrollTop (not visibleRange which includes overscan).
-      const scrollTop = tableRef.current?.scrollTop ?? 0
-      const firstVisibleRow = Math.floor(scrollTop / rowStride)
-
-      if (removedAbsoluteIndex !== null) {
-        // Item was on a cached page — use exact position
-        if (removedAbsoluteIndex <= firstVisibleRow) {
-          tableRef.current?.scrollBy(-rowStride)
-        }
-      } else if (lastKnownPage !== undefined && lastKnownPage >= 0) {
-        // Item was known but not on a cached page — use last-known page
-        const firstVisiblePage = Math.floor(firstVisibleRow / pageSize)
-        if (lastKnownPage < firstVisiblePage) {
-          tableRef.current?.scrollBy(-rowStride)
-        }
       }
 
       // Self-heal: surgicalPull leaves the page short when the next
@@ -944,13 +778,540 @@ export function useTableCache<T>(
 /* ── Helpers ──────────────────────────────────────────────────── */
 
 /**
+ * Development only. Checks a fetched page against `compare`, once per cache.
+ * A mismatch is the one sort error the cache cannot repair: every placement it
+ * derives is only as right as the comparator's agreement with the server.
+ */
+function warnIfUnsorted<T>(cache: CacheState<T>, items: T[]) {
+  if (process.env.NODE_ENV === 'production') {
+    return
+  }
+  for (let i = 1; i < items.length; i++) {
+    if (cache.warnedUnsorted && cache.warnedTies) {
+      return
+    }
+    const order = cache.compare(items[i - 1], items[i])
+    if (order > 0 && !cache.warnedUnsorted) {
+      cache.warnedUnsorted = true
+      console.warn(
+        '[useTableCache] `fetchItems` returned rows that are not in `compare` ' +
+          `order (ids "${cache.getItemId(items[i - 1])}" and ` +
+          `"${cache.getItemId(items[i])}"). \`upsert()\` places rows with ` +
+          '`compare`, so it has to sort exactly as the server does — same ' +
+          'field, direction, collation and tiebreaker. Until it does, pushed ' +
+          'rows land in the wrong position.',
+      )
+    }
+    if (order === 0 && !cache.warnedTies) {
+      cache.warnedTies = true
+      console.warn(
+        '[useTableCache] `compare` returned 0 for two different rows (ids ' +
+          `"${cache.getItemId(items[i - 1])}" and ` +
+          `"${cache.getItemId(items[i])}"). Rows that tie have no position ` +
+          'the cache can derive, so a pushed row is placed before its equals. ' +
+          'Break ties the way the server does (usually on the ID, in the sort ' +
+          'direction).',
+      )
+    }
+  }
+}
+
+/** Drop a cached page together with what is tracked about it. */
+function dropPage<T>(cache: CacheState<T>, pageIndex: number) {
+  cache.pages.delete(pageIndex)
+  cache.stale.delete(pageIndex)
+}
+
+/**
+ * Rows from `fromPage` on changed offsets: whatever is in flight for them was
+ * (or may have been) read before that, and must not be taken at face value.
+ */
+function markDirtyFrom<T>(cache: CacheState<T>, fromPage: number) {
+  for (const pageIndex of cache.inflight) {
+    if (pageIndex >= fromPage) {
+      cache.dirtyInflight.add(pageIndex)
+    }
+  }
+}
+
+/**
+ * Number of leading pages that form one unbroken, trustworthy run from row 0.
+ * Every row these pages do not hold lies after their rows.
+ */
+function prefixPageCount<T>(cache: CacheState<T>, pageSize: number) {
+  let count = 0
+  for (;;) {
+    const page = cache.pages.get(count)
+    if (!page || cache.stale.has(count)) {
+      return count
+    }
+    count++
+    if (page.length < pageSize) {
+      return count
+    }
+  }
+}
+
+/** Whether every row of the result set is on a page that can be trusted. */
+function holdsEveryRow<T>(cache: CacheState<T>, pageSize: number) {
+  const pageCount = prefixPageCount(cache, pageSize)
+  let rows = 0
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+    rows += cache.pages.get(pageIndex)!.length
+  }
+  return rows >= cache.totalCount + cache.uncounted
+}
+
+/**
+ * A row the cache does not hold moved or left. Wherever it was, it was past the
+ * unbroken run from row 0, so those pages are untouched — but any page beyond
+ * the first gap may have had it above them, and is now off by one.
+ */
+function markStaleBeyondPrefix<T>(cache: CacheState<T>, pageSize: number) {
+  const pageCount = prefixPageCount(cache, pageSize)
+  for (const pageIndex of cache.pages.keys()) {
+    if (pageIndex >= pageCount) {
+      cache.stale.add(pageIndex)
+    }
+  }
+  markDirtyFrom(cache, 0)
+}
+
+/**
+ * Find a row on a cached page. A page that is not stale is preferred: only
+ * there does the slot say where the server has the row. `trusted` is false for
+ * a row found on a stale page alone.
+ */
+function locateRow<T>(cache: CacheState<T>, id: string) {
+  let untrusted: { pageIndex: number; idx: number; trusted: boolean } | null =
+    null
+  for (const [pageIndex, page] of cache.pages) {
+    const trusted = !cache.stale.has(pageIndex)
+    if (!trusted && untrusted) {
+      continue
+    }
+    const idx = page.findIndex((row) => cache.getItemId(row) === id)
+    if (idx !== -1) {
+      if (trusted) {
+        return { pageIndex, idx, trusted }
+      }
+      untrusted = { pageIndex, idx, trusted }
+    }
+  }
+  return untrusted
+}
+
+/**
+ * Whether a changed row still sorts between the rows around it. A neighbour
+ * the cache does not hold, or holds on a stale page, counts as "no": the row
+ * may have moved past it.
+ */
+function staysInPlace<T>(
+  cache: CacheState<T>,
+  pageIndex: number,
+  idx: number,
+  item: T,
+  pageSize: number,
+) {
+  const page = cache.pages.get(pageIndex)!
+
+  if (idx > 0) {
+    if (cache.compare(page[idx - 1], item) > 0) {
+      return false
+    }
+  } else if (pageIndex > 0) {
+    const previous = cache.pages.get(pageIndex - 1)
+    if (
+      !previous ||
+      previous.length < pageSize ||
+      cache.stale.has(pageIndex - 1)
+    ) {
+      return false
+    }
+    if (cache.compare(previous[previous.length - 1], item) > 0) {
+      return false
+    }
+  }
+
+  if (idx < page.length - 1) {
+    return cache.compare(item, page[idx + 1]) <= 0
+  }
+  if (pageIndex * pageSize + idx >= cache.totalCount + cache.uncounted - 1) {
+    // Last row of the result set
+    return true
+  }
+  const next = cache.pages.get(pageIndex + 1)
+  if (
+    page.length < pageSize ||
+    !next ||
+    next.length === 0 ||
+    cache.stale.has(pageIndex + 1)
+  ) {
+    return false
+  }
+  return cache.compare(item, next[0]) <= 0
+}
+
+/**
+ * Where `item` sorts among the rows the cache can vouch for, or null when that
+ * is outside them: after the last such row while the server has more, or with
+ * none cached. Stale pages are skipped — their rows prove nothing about order.
+ *
+ * `counted` says whether `totalCount` already includes the item — true for a
+ * row that is moving, false for one entering the result set. It decides how
+ * many rows the cache must hold to know it has reached the end of the dataset.
+ */
+function findPlacement<T>(
+  cache: CacheState<T>,
+  item: T,
+  pageSize: number,
+  counted: boolean,
+): Placement | null {
+  const otherRows = cache.totalCount + cache.uncounted - (counted ? 1 : 0)
+  const pageIndices = [...cache.pages.keys()].sort((a, b) => a - b)
+  let lastFilledPage = -1
+  let lastFilledIsStale = false
+
+  for (const pageIndex of pageIndices) {
+    const page = cache.pages.get(pageIndex)!
+    if (page.length === 0) {
+      continue
+    }
+    lastFilledPage = pageIndex
+    lastFilledIsStale = cache.stale.has(pageIndex)
+    if (lastFilledIsStale) {
+      continue
+    }
+
+    if (cache.compare(item, page[0]) <= 0) {
+      // Before the first row of this page — and after the last row of every
+      // trustworthy page before it. That is this exact slot only if the page
+      // before is one of those and cached in full; otherwise the rows in
+      // between are unknown.
+      const previous = cache.pages.get(pageIndex - 1)
+      const exact =
+        pageIndex === 0 ||
+        (previous !== undefined &&
+          previous.length >= pageSize &&
+          !cache.stale.has(pageIndex - 1))
+      return { pageIndex, idx: 0, exact }
+    }
+
+    if (cache.compare(item, page[page.length - 1]) <= 0) {
+      // Binary search for insertion point
+      let lo = 0
+      let hi = page.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (cache.compare(item, page[mid]) <= 0) {
+          hi = mid
+        } else {
+          lo = mid + 1
+        }
+      }
+      return { pageIndex, idx: lo, exact: true }
+    }
+  }
+
+  if (lastFilledPage === -1) {
+    // No rows cached. An empty result set (0→1 transition) takes the row on
+    // its empty first page; anything else is the server's to place.
+    return otherRows <= 0 && cache.pages.has(0) && !cache.stale.has(0)
+      ? { pageIndex: 0, idx: 0, exact: true }
+      : null
+  }
+
+  // After the last row the cache can vouch for. If that row is the last of the
+  // dataset there are no unseen rows in between, so the item goes right behind
+  // it. A stale page further down means there are, whatever it holds.
+  const lastPage = cache.pages.get(lastFilledPage)!
+  if (
+    !lastFilledIsStale &&
+    lastFilledPage * pageSize + lastPage.length >= otherRows
+  ) {
+    return { pageIndex: lastFilledPage, idx: lastPage.length, exact: true }
+  }
+  return null
+}
+
+/** Put a row at its placement. Returns its absolute index. */
+function insertRow<T>(
+  cache: CacheState<T>,
+  placement: Placement,
+  item: T,
+  pageSize: number,
+) {
+  const { pageIndex, idx } = placement
+  cache.pages.get(pageIndex)!.splice(idx, 0, item)
+  cache.knownIds.set(cache.getItemId(item), pageIndex)
+  surgicalShift(cache, pageIndex, pageSize)
+  if (!placement.exact) {
+    // Every row from here on is at its new offset, but this slot is a guess:
+    // the row may belong further up, in the gap. Let the server say.
+    cache.stale.add(pageIndex)
+  }
+  // A guessed slot says nothing about which page above really took the row.
+  markDirtyFrom(cache, placement.exact ? pageIndex : 0)
+  return pageIndex * pageSize + idx
+}
+
+/**
+ * Take a row off its cached page. Returns where it stood, or null if it is not
+ * on one. Only a page that is not stale knows where the server had the row, so
+ * only there are the rows behind it moved up; on a stale page the copy is just
+ * dropped and the caller has to treat the row's position as unknown.
+ */
+function detachRow<T>(cache: CacheState<T>, id: string, pageSize: number) {
+  const located = locateRow(cache, id)
+  if (!located) {
+    return null
+  }
+  const { pageIndex, idx, trusted } = located
+  cache.pages.get(pageIndex)!.splice(idx, 1)
+  if (trusted) {
+    surgicalPull(cache, pageIndex, pageSize)
+    markDirtyFrom(cache, pageIndex)
+  }
+  return { index: pageIndex * pageSize + idx, trusted }
+}
+
+function applyUpsert<T>(
+  cache: CacheState<T>,
+  item: T,
+  pageSize: number,
+  firstVisibleRow: number,
+): MutationOutcome {
+  const id = cache.getItemId(item)
+  const located = locateRow(cache, id)
+
+  // ── On a page that is not stale: its slot is the row's position ──
+  if (located?.trusted) {
+    const { pageIndex, idx } = located
+    const page = cache.pages.get(pageIndex)!
+
+    // Same sort key, or a new one that still fits between its neighbours:
+    // replace in place.
+    if (
+      cache.compare(page[idx], item) === 0 ||
+      staysInPlace(cache, pageIndex, idx, item, pageSize)
+    ) {
+      page[idx] = item
+      if (cache.inflight.has(pageIndex)) {
+        // A refetch of this page may answer with the row as it was.
+        cache.dirtyInflight.add(pageIndex)
+      }
+      return { scrollRows: 0, recount: false }
+    }
+
+    // The row sorts somewhere else now: take it out and place it again. The
+    // count does not change, the row is still part of the result set.
+    let scrollRows = 0
+    const removed = detachRow(cache, id, pageSize)!
+    if (removed.index <= firstVisibleRow) {
+      scrollRows -= 1
+    }
+
+    const placement = findPlacement(cache, item, pageSize, true)
+    if (placement) {
+      const insertedAt = insertRow(cache, placement, item, pageSize)
+      if (insertedAt <= firstVisibleRow + scrollRows) {
+        scrollRows += 1
+      }
+    } else {
+      // Moved past the cached rows; the server has it on a page not held here.
+      cache.knownIds.set(id, PAGE_UNPLACED)
+      markDirtyFrom(cache, 0)
+    }
+    return { scrollRows, recount: false }
+  }
+
+  // ── Not on a page the cache can vouch for ───────────────────────
+  // A tombstoned ID is not known: the item left the set and is now
+  // re-entering it. Nor is a known ID once every row is cached and it is not
+  // among them. Both count as new.
+  const holdsAll = !located && holdsEveryRow(cache, pageSize)
+  const knownPage = cache.knownIds.get(id)
+  const isNew =
+    knownPage === undefined || knownPage === PAGE_REMOVED || holdsAll
+  const prefixRows = prefixPageCount(cache, pageSize) * pageSize
+
+  if (!holdsAll) {
+    // Short of holding every row, the cache cannot tell a row entering the
+    // result set from one that changed on a page not held here — an ID it has
+    // never seen may be either. If the row was already in the set, it left a
+    // position past the unbroken run from row 0, and any page beyond the first
+    // gap may have had it above them.
+    markStaleBeyondPrefix(cache, pageSize)
+  }
+
+  const placement = findPlacement(cache, item, pageSize, !isNew)
+
+  if (located) {
+    // A copy on a stale page: shown, but neither its slot nor its content
+    // says where the server has the row, or whether it moved. Keep showing it
+    // there, refreshed, unless the row now has a slot the cache can vouch for.
+    const stalePage = cache.pages.get(located.pageIndex)!
+    if (placement) {
+      stalePage.splice(located.idx, 1)
+    } else {
+      stalePage[located.idx] = item
+    }
+  }
+
+  if (!placement) {
+    // Sorts outside the cached rows — the server places it.
+    cache.knownIds.set(id, PAGE_UNPLACED)
+    markDirtyFrom(cache, 0)
+    if (isNew) {
+      if (cache.fetchCount) {
+        // Whether this is a new row or one from a never-fetched page is the
+        // server's call; until it answers, only remember that there may be
+        // one more row than `totalCount` says.
+        cache.uncounted += 1
+      } else {
+        cache.totalCount += 1
+      }
+    }
+    return { scrollRows: 0, recount: isNew }
+  }
+
+  const insertedAt = insertRow(cache, placement, item, pageSize)
+  // "New" is the cache's best knowledge, not a fact: an ID it has never seen
+  // may be a row from a never-fetched page, and then a page in flight above
+  // the insert can still answer with the row where it used to be.
+  markDirtyFrom(cache, 0)
+  if (isNew) {
+    cache.totalCount += 1
+  }
+
+  // Scroll correction: an insert at or above the first visible row shifts the
+  // visible content down by one. For a row that moved in from elsewhere that
+  // only holds while the viewport is inside the unbroken run — past it, the
+  // row may have come from above the viewport, and the refetch settles it.
+  const shiftsViewport =
+    insertedAt <= firstVisibleRow && (isNew || firstVisibleRow < prefixRows)
+
+  // The count is asked for either way: drift correction after an insert, and
+  // a check on "known" for a row that entered the cached rows.
+  return { scrollRows: shiftsViewport ? 1 : 0, recount: true }
+}
+
+function applyRemove<T>(
+  cache: CacheState<T>,
+  id: string,
+  pageSize: number,
+  firstVisibleRow: number,
+): MutationOutcome | null {
+  const lastKnownPage = cache.knownIds.get(id)
+
+  // Already gone. A second removal of the same ID would shrink the table
+  // by one more row than actually left it — the rows are still cached, so
+  // the count is what decides how many of them the table renders.
+  if (lastKnownPage === PAGE_REMOVED) {
+    return null
+  }
+
+  cache.knownIds.set(id, PAGE_REMOVED)
+
+  const removed = detachRow(cache, id, pageSize)
+  const removedAt = removed ? removed.index : null
+  if (!removed?.trusted) {
+    // Not on a page that knows its position. If it was in the result set at
+    // all, the rows of every cached page past the first gap may have moved up
+    // by one.
+    markStaleBeyondPrefix(cache, pageSize)
+  }
+
+  let recount = false
+  if (lastKnownPage === PAGE_UNPLACED && cache.fetchCount) {
+    // Pushed, but never placed: its arrival was left to `fetchCount`, so the
+    // count may not include it yet. Decrementing then puts the count below the
+    // rows that exist, and a count that is too low makes the cache take its
+    // last cached row for the end of the dataset and append rows behind it.
+    recount = true
+  } else if (lastKnownPage !== undefined) {
+    // Seen in this result set → the count is definitively one lower.
+    cache.totalCount = Math.max(0, cache.totalCount - 1)
+    // Drift correction, as after a definitive insert in upsert().
+    recount = true
+  } else if (cache.fetchCount) {
+    // Never seen: either an item on a never-fetched page (the count really
+    // did drop) or an ID that was never in this filtered result set — a
+    // subscription pushing changes the filter would have excluded. The
+    // cache cannot tell them apart, and decrementing on the second case
+    // hides a row it still holds, so let the server settle it.
+    recount = true
+  } else {
+    cache.totalCount = Math.max(0, cache.totalCount - 1)
+  }
+
+  // ── Scroll correction: was the item at or above the viewport?
+  let scrollRows = 0
+  if (removedAt !== null) {
+    // Item was on a cached page — use exact position
+    if (removedAt <= firstVisibleRow) {
+      scrollRows = -1
+    }
+  } else if (lastKnownPage !== undefined && lastKnownPage >= 0) {
+    // Item was known but not on a cached page — use last-known page
+    const firstVisiblePage = Math.floor(firstVisibleRow / pageSize)
+    if (lastKnownPage < firstVisiblePage) {
+      scrollRows = -1
+    }
+  }
+
+  return { scrollRows, recount }
+}
+
+/**
+ * Take a page response into the cache. Returns true when a mutation overtook
+ * the request: the page then stays stale and has to be fetched again.
+ */
+function settlePage<T>(
+  cache: CacheState<T>,
+  pageIndex: number,
+  result: { items: T[]; total: number },
+  pageSize: number,
+) {
+  cache.inflight.delete(pageIndex)
+  const overtaken = cache.dirtyInflight.delete(pageIndex)
+  warnIfUnsorted(cache, result.items)
+
+  if (overtaken) {
+    // The rows moved while this was in flight, so the response is off by
+    // however many did. A page the cache holds in full was kept right by the
+    // mutations themselves and stays; anything less is better filled with
+    // nearly-right rows than left as placeholders until the retry lands.
+    const held = cache.pages.get(pageIndex)
+    if (!held || held.length < pageSize) {
+      cache.pages.set(pageIndex, result.items)
+      for (const item of result.items) {
+        cache.knownIds.set(cache.getItemId(item), pageIndex)
+      }
+    }
+    cache.stale.add(pageIndex)
+    return true
+  }
+
+  cache.pages.set(pageIndex, result.items)
+  cache.totalCount = result.total
+  // Nothing overtook this request, so the total covers every row so far.
+  cache.uncounted = 0
+  cache.stale.delete(pageIndex)
+  for (const item of result.items) {
+    cache.knownIds.set(cache.getItemId(item), pageIndex)
+  }
+  return false
+}
+
+/**
  * After inserting an item into a page (which now has pageSize + 1 items),
  * cascade the overflow through subsequent contiguous cached pages.
  * Each page pops its last item and unshifts it onto the next page.
- * The last contiguous page is truncated to pageSize.
  *
  * If a gap is encountered (next page index not cached), all cached
  * pages after the gap are invalidated (they can't be surgically fixed).
+ * The same goes for the pages after one that had room for the overflow.
  */
 function surgicalShift<T>(
   cache: CacheState<T>,
@@ -958,13 +1319,17 @@ function surgicalShift<T>(
   pageSize: number,
 ) {
   let currentPage = cache.pages.get(pageIndex)
-  if (!currentPage || currentPage.length <= pageSize) {
+  if (!currentPage) {
     return
   }
 
-  let nextIndex = pageIndex + 1
+  let currentIndex = pageIndex
+  // A stale page may hold a row placed by guess. Once it overflows, that row
+  // can be the one handed on, so the doubt travels with the cascade.
+  let doubtful = cache.stale.has(pageIndex)
   while (currentPage.length > pageSize) {
     const overflow = currentPage.pop()!
+    const nextIndex = currentIndex + 1
 
     const nextPage = cache.pages.get(nextIndex)
     if (!nextPage) {
@@ -973,10 +1338,13 @@ function surgicalShift<T>(
       // fetchPage() will re-fetch the full page when scrolling reaches it.
       cache.pages.set(nextIndex, [overflow])
       cache.knownIds.set(cache.getItemId(overflow), nextIndex)
+      if (doubtful) {
+        cache.stale.add(nextIndex)
+      }
       // Invalidate any cached pages beyond the seeded page (they're shifted)
-      for (const key of cache.pages.keys()) {
+      for (const key of [...cache.pages.keys()]) {
         if (key > nextIndex) {
-          cache.pages.delete(key)
+          dropPage(cache, key)
         }
       }
       return
@@ -985,15 +1353,23 @@ function surgicalShift<T>(
     nextPage.unshift(overflow)
     // Update the knownIds page index for the shifted item
     cache.knownIds.set(cache.getItemId(overflow), nextIndex)
+    if (doubtful) {
+      cache.stale.add(nextIndex)
+    }
+    doubtful = cache.stale.has(nextIndex)
 
     currentPage = nextPage
-    nextIndex++
+    currentIndex = nextIndex
   }
 
-  // The last contiguous page now has pageSize + 1 items if we
-  // didn't hit a gap — truncate it
-  if (currentPage.length > pageSize) {
-    currentPage.pop()
+  // The cascade ended in a page with room for one more row. Unless that page
+  // is the end of the dataset, it had room only because the cache is missing
+  // rows of it — and the last of those is the row that moved on to the next
+  // page. The pages behind it are therefore off by a row the cache never held.
+  for (const key of cache.pages.keys()) {
+    if (key > currentIndex) {
+      cache.stale.add(key)
+    }
   }
 }
 
@@ -1016,24 +1392,36 @@ function surgicalPull<T>(
   }
 
   let currentIndex = pageIndex
+  // Only a page that was full has its last slot free for the row behind it.
+  // One that was short already is missing rows the cache never held; the row
+  // pulled across belongs behind those, not behind the last one it has.
+  let takesRow = currentPage.length === pageSize - 1
   while (currentPage.length < pageSize) {
     const nextIndex = currentIndex + 1
     const nextPage = cache.pages.get(nextIndex)
     if (!nextPage || nextPage.length === 0) {
       // Gap or empty page: invalidate all cached pages after this point
-      for (const key of cache.pages.keys()) {
+      for (const key of [...cache.pages.keys()]) {
         if (key > currentIndex) {
-          cache.pages.delete(key)
+          dropPage(cache, key)
         }
       }
       return
     }
 
+    const nextWasFull = nextPage.length >= pageSize
     const pulled = nextPage.shift()!
-    currentPage.push(pulled)
+    if (takesRow) {
+      currentPage.push(pulled)
+      if (cache.stale.has(nextIndex)) {
+        // The row pulled across may be the one that page holds by guess.
+        cache.stale.add(currentIndex)
+      }
+    }
     // Update the knownIds page index for the pulled item
     cache.knownIds.set(cache.getItemId(pulled), currentIndex)
 
+    takesRow = nextWasFull
     currentPage = nextPage
     currentIndex = nextIndex
   }
