@@ -6,6 +6,7 @@ import {
   type ReactNode,
   forwardRef,
   isValidElement,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -45,6 +46,14 @@ export interface VirtualTableProps<
    * Default: `true`.
    */
   adjustScrollPosition?: boolean
+
+  /**
+   * Stable key for the row at an index, undefined if it has none yet.
+   * `useTableCache` returns one that yields the item's ID, so spreading the
+   * cache wires it up. With it a row keeps its DOM node and local state when
+   * rows are inserted or removed above it; without it rows are keyed by index.
+   */
+  getRowKey?: (index: number) => string | number | undefined
 
   /** Called when the visible row range changes (for triggering page fetches) */
   onRangeChange?: (range: { start: number; end: number }) => void
@@ -213,6 +222,14 @@ export function createTableRow<D extends Partial<VirtualTableRowProps> = {}>(
 
 /* ── Constants ──────────────────────────────────────────────────── */
 
+/**
+ * Tallest the scrollable body is made. Browsers stop laying out beyond a
+ * height of their own (about 17.9 million pixels in Firefox, 33.5 million in
+ * Chrome and Safari); rows past it could never be scrolled to. A taller
+ * dataset is squeezed into this height instead — see `virtualScroll`.
+ */
+const MAX_BODY_HEIGHT = 15_000_000
+
 const GRID_VAR = '--vtable-grid-cols'
 const GRID_VAR_REF = `var(${GRID_VAR})`
 
@@ -231,6 +248,23 @@ function buildGridTemplate(columns: VirtualTableColumnDef[]): string {
       return `minmax(${min}, 1fr)`
     })
     .join(' ')
+}
+
+/**
+ * Map the scroll position of a body squeezed into `MAX_BODY_HEIGHT` onto the
+ * full height of the dataset: the scrollbar's travel covers every row, so one
+ * pixel scrolled moves the rows by `ratio` pixels. With nothing cut off the
+ * ratio is 1 and both positions are the same.
+ *
+ * `scrollMax` is how far the element can scroll, `cutOff` the height the body
+ * is short of the dataset's.
+ */
+function virtualScroll(scrollTop: number, scrollMax: number, cutOff: number) {
+  if (cutOff <= 0 || scrollMax <= 0) {
+    return { top: scrollTop, ratio: 1 }
+  }
+  const ratio = (scrollMax + cutOff) / scrollMax
+  return { top: scrollTop * ratio, ratio }
 }
 
 /* ── Slot Components (render nothing — used as config markers) ── */
@@ -383,26 +417,21 @@ function VirtualTableCell({
 
 interface DataRowProps {
   index: number
+  /** Distance from the top of the body in pixels */
+  top: number
   rowHeight: number
-  rowStride: number
   rowProps: ComponentProps<'div'>
   children: ReactNode
 }
 
-function DataRow({
-  index,
-  rowHeight,
-  rowStride,
-  rowProps,
-  children,
-}: DataRowProps) {
+function DataRow({ index, top, rowHeight, rowProps, children }: DataRowProps) {
   const { className, style, ...restProps } = rowProps
   return (
     <div
       className="absolute w-full will-change-transform contain-[layout_style_paint]"
       style={{
         height: rowHeight,
-        transform: `translateY(${index * rowStride}px)`,
+        transform: `translateY(${top}px)`,
       }}
     >
       <div
@@ -420,6 +449,85 @@ function DataRow({
     </div>
   )
 }
+
+/* ── Row slot ──────────────────────────────────────────────────── */
+
+interface RowSlotProps {
+  index: number
+  top: number
+  rowHeight: number
+  renderRow: (index: number) => ReactNode | null
+  skeletonRow: Slots['skeletonRow']
+  /**
+   * The props object VirtualTable was rendered with. React hands a component
+   * the same object again when it re-renders for its own state — which is what
+   * a scroll is — and a new one whenever its parent rendered. So while this is
+   * unchanged, nobody has offered new content for the row.
+   */
+  tableProps: object
+}
+
+/**
+ * One visible row: asks the body's render function for its content and falls
+ * back to the skeleton row. Memoized, so a scroll renders only the rows that
+ * come into view, not the ones that merely stay.
+ */
+const RowSlot = memo(
+  function RowSlot({
+    index,
+    top,
+    rowHeight,
+    renderRow,
+    skeletonRow,
+  }: RowSlotProps) {
+    const content = renderRow(index)
+    if (content === null) {
+      if (!skeletonRow) {
+        return null
+      }
+      const { children: skeletonContent, ...skeletonProps } = skeletonRow
+      return (
+        <DataRow
+          index={index}
+          top={top}
+          rowHeight={rowHeight}
+          rowProps={skeletonProps}
+        >
+          {skeletonContent}
+        </DataRow>
+      )
+    }
+
+    const rowElement = content as ReactElement
+    const rowDefaults = (rowElement.type as any)?.slotDefaults ?? {}
+    const rawProps = rowElement.props as VirtualTableRowProps
+    const { children: cellContent, ...userRowProps } = rawProps
+    const rowProps = {
+      ...rowDefaults,
+      ...userRowProps,
+      className: twMerge(
+        rowDefaults.className as string,
+        userRowProps.className,
+      ),
+    }
+
+    return (
+      <DataRow
+        index={index}
+        top={top}
+        rowHeight={rowHeight}
+        rowProps={rowProps}
+      >
+        {cellContent}
+      </DataRow>
+    )
+  },
+  (previous, next) =>
+    previous.index === next.index &&
+    previous.top === next.top &&
+    previous.rowHeight === next.rowHeight &&
+    previous.tableProps === next.tableProps,
+)
 
 /* ── Skeleton → SVG background snapshot ────────────────────────── */
 
@@ -562,12 +670,16 @@ function domToSvgDataUrl(
 /* ── VirtualTable ──────────────────────────────────────────────── */
 
 function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
-  {
+  props: VirtualTableProps<TExtras>,
+  ref: React.ForwardedRef<VirtualTableHandle>,
+) {
+  const {
     totalCount,
     rowHeight,
     rowGap = 0,
     overscan = 5,
     adjustScrollPosition = true,
+    getRowKey,
 
     onRangeChange,
     onScroll: onScrollProp,
@@ -575,9 +687,7 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
     style: styleProp,
     'aria-label': ariaLabel,
     children,
-  }: VirtualTableProps<TExtras>,
-  ref: React.ForwardedRef<VirtualTableHandle>,
-) {
+  } = props
   const scrollRef = useRef<HTMLDivElement>(null)
   const rowgroupRef = useRef<HTMLDivElement>(null)
   const skeletonCaptureRef = useRef<HTMLDivElement>(null)
@@ -596,26 +706,55 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
   const adjustRef = useRef(adjustScrollPosition)
   adjustRef.current = adjustScrollPosition
 
+  // ── Body height ──────────────────────────────────────────────
+  // What the dataset needs, and what the body is given: beyond
+  // MAX_BODY_HEIGHT the rest is reached by scaling the scroll position.
+  const totalHeight =
+    totalCount > 0 ? totalCount * (rowHeight + rowGap) - rowGap : 0
+  const bodyHeight = Math.min(totalHeight, MAX_BODY_HEIGHT)
+  const cutOffRef = useRef(0)
+  cutOffRef.current = totalHeight - bodyHeight
+
+  /** Scroll position in the dataset's own pixels, and its scale. */
+  const readScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) {
+      return { top: 0, ratio: 1, shift: 0 }
+    }
+    const { top, ratio } = virtualScroll(
+      el.scrollTop,
+      el.scrollHeight - el.clientHeight,
+      cutOffRef.current,
+    )
+    return { top, ratio, shift: el.scrollTop - top }
+  }, [])
+
   // ── Imperative handle ────────────────────────────────────────
+  // Positions are in the dataset's pixels (row index × row stride), whatever
+  // the body's real height.
   useImperativeHandle(
     ref,
     () => ({
       get scrollTop() {
-        return scrollRef.current?.scrollTop ?? 0
+        return readScroll().top
       },
       scrollTo: (px: number) => {
-        scrollRef.current?.scrollTo({ top: px })
+        scrollRef.current?.scrollTo({ top: px / readScroll().ratio })
       },
       scrollBy: (px: number) => {
         if (adjustRef.current && scrollRef.current) {
-          scrollRef.current.scrollTop += px
+          scrollRef.current.scrollTop += px / readScroll().ratio
         }
       },
     }),
-    [],
+    [readScroll],
   )
   const [visibleRange, setVisibleRange] = useState({ start: 0, end: 0 })
   const prevRangeRef = useRef({ start: 0, end: 0 })
+  // How far the rows are moved against their place in the dataset so that
+  // they show up at the scaled scroll position. 0 unless the body is capped.
+  const [scrollShift, setScrollShift] = useState(0)
+  const scrollShiftRef = useRef(0)
 
   const { header, body, skeletonRow, empty, footer } = extractSlots(children)
   const columns = header?.columns ?? []
@@ -638,7 +777,7 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
       return null
     }
 
-    const scrollTop = el.scrollTop
+    const scrollTop = readScroll().top
     const viewportHeight = el.clientHeight
 
     const stride = rowHeight + rowGap
@@ -654,19 +793,37 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
       return { start, end }
     }
     return null
-  }, [totalCount, rowHeight, rowGap, overscan])
+  }, [totalCount, rowHeight, rowGap, overscan, readScroll])
+
+  /** The shift for the current scroll position, if it is a different one. */
+  const computeShift = useCallback(() => {
+    const { shift } = readScroll()
+    if (shift === scrollShiftRef.current) {
+      return null
+    }
+    scrollShiftRef.current = shift
+    return shift
+  }, [readScroll])
 
   // ── Scroll handler (synchronous for flicker-free scrolling) ────
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (el) {
-      onScrollProp?.(el.scrollTop, el.scrollHeight)
+      onScrollProp?.(readScroll().top, el.scrollHeight + cutOffRef.current)
     }
     const range = computeRange()
-    if (range) {
-      flushSync(() => setVisibleRange(range))
+    const shift = computeShift()
+    if (range || shift !== null) {
+      flushSync(() => {
+        if (range) {
+          setVisibleRange(range)
+        }
+        if (shift !== null) {
+          setScrollShift(shift)
+        }
+      })
     }
-  }, [computeRange, onScrollProp])
+  }, [computeRange, computeShift, onScrollProp, readScroll])
 
   // ── Skeleton background snapshot ───────────────────────────────
   const hasSkeletonSlot = !!skeletonRow
@@ -724,7 +881,11 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
     if (range) {
       setVisibleRange(range)
     }
-  }, [computeRange])
+    const shift = computeShift()
+    if (shift !== null) {
+      setScrollShift(shift)
+    }
+  }, [computeRange, computeShift])
 
   // Recalculate when the scroll container is resized (e.g. browser
   // height change).  A resize doesn't fire a scroll event, so the
@@ -740,10 +901,14 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
       if (range) {
         setVisibleRange(range)
       }
+      const shift = computeShift()
+      if (shift !== null) {
+        setScrollShift(shift)
+      }
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [computeRange])
+  }, [computeRange, computeShift])
 
   // Notify consumer when visible range changes
   useEffect(() => {
@@ -901,54 +1066,32 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
   }
 
   // ── Build visible rows ─────────────────────────────────────────
+  const rowStride = rowHeight + rowGap
   const rows: ReactNode[] = []
+  const usedKeys = new Set<string>()
   for (let i = visibleRange.start; i < visibleRange.end; i++) {
-    const content = renderRow(i)
-    if (content === null) {
-      if (skeletonRow) {
-        const { children: skeletonContent, ...skeletonProps } = skeletonRow
-        rows.push(
-          <DataRow
-            key={`row-${i}`}
-            index={i}
-            rowHeight={rowHeight}
-            rowStride={rowHeight + rowGap}
-            rowProps={skeletonProps}
-          >
-            {skeletonContent}
-          </DataRow>,
-        )
-      }
-    } else {
-      const rowElement = content as ReactElement
-      const rowDefaults = (rowElement.type as any)?.slotDefaults ?? {}
-      const rawProps = rowElement.props as VirtualTableRowProps
-      const { children: cellContent, ...userRowProps } = rawProps
-      const rowProps = {
-        ...rowDefaults,
-        ...userRowProps,
-        className: twMerge(
-          rowDefaults.className as string,
-          userRowProps.className,
-        ),
-      }
-
-      rows.push(
-        <DataRow
-          key={`row-${i}`}
-          index={i}
-          rowHeight={rowHeight}
-          rowStride={rowHeight + rowGap}
-          rowProps={rowProps}
-        >
-          {cellContent}
-        </DataRow>,
-      )
+    // Keyed by what the row shows where the caller can say, by position
+    // otherwise. A key that turns up twice in one render (the cache may hold a
+    // row on two pages until a refetch settles it) falls back to the position.
+    const rowKey = getRowKey?.(i)
+    let key = rowKey === undefined ? `row-${i}` : `id-${rowKey}`
+    if (usedKeys.has(key)) {
+      key = `row-${i}`
     }
-  }
+    usedKeys.add(key)
 
-  const totalHeight =
-    totalCount > 0 ? totalCount * (rowHeight + rowGap) - rowGap : 0
+    rows.push(
+      <RowSlot
+        key={key}
+        index={i}
+        top={i * rowStride + scrollShift}
+        rowHeight={rowHeight}
+        renderRow={renderRow}
+        skeletonRow={skeletonRow}
+        tableProps={props}
+      />,
+    )
+  }
 
   return (
     <>
@@ -1005,7 +1148,13 @@ function VirtualTableInner<TExtras extends Record<string, unknown> = {}>(
           ref={rowgroupRef}
           role="rowgroup"
           className="relative"
-          style={{ height: totalHeight }}
+          style={{
+            height: bodyHeight,
+            // The skeleton background repeats from the top of the body; move
+            // it along with the rows when they are shifted.
+            backgroundPositionY:
+              scrollShift === 0 ? undefined : scrollShift % rowStride,
+          }}
         >
           {/* Hidden skeleton row used as capture source for the
               repeating SVG background (visibility: hidden still

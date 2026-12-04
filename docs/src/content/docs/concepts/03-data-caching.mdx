@@ -60,6 +60,12 @@ Pages are fetched on demand as the user scrolls. The flow works like this:
 
 Pages that have already been fetched are not re-fetched. Duplicate requests for the same page are automatically prevented.
 
+While the rows fly by — a dragged scrollbar, a hard flick — no page is requested until the scrolling settles, and requests for pages that were scrolled away are aborted through the `AbortSignal` that `fetchItems` receives. With `maxPages` the cache also releases the pages furthest from the viewport. See [Page Fetching](/reference/02-use-table-cache/#page-fetching) and [Releasing Pages](/reference/02-use-table-cache/#releasing-pages).
+
+## Rendering
+
+`upsert()` and `remove()` change the cache immediately, but the table renders at most once per animation frame, and not at all for a change that alters nothing on screen. A burst of subscription events therefore costs one render, not one per event.
+
 ## Sort-aware upsert
 
 The cache keeps rows in page slots addressed by offset, and every pushed change moves offsets. `upsert()` follows each of those moves through — and where it cannot know the outcome, it says so and refetches instead of guessing.
@@ -131,6 +137,8 @@ const cache = useTableCache('users', {
 ```
 
 The debounce prevents a burst of real-time events from firing many count requests. Only the last one in a 150 ms window executes.
+
+If your events already carry the size of the result set, skip the request altogether: `cache.upsert(item, { total })` and `cache.remove(id, { total })` take the count from the event.
 
 A count response is discarded if a later mutation has asked for the count in the meantime — it may be from before that mutation.
 

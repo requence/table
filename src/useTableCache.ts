@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 
 import type { VirtualTableHandle } from './VirtualTable.tsx'
 
@@ -48,10 +49,16 @@ export interface UseTableCacheOptions<T> {
    *   → component suspends → Suspense fallback is shown.
    * • Subsequent calls (at least one page cached): non-blocking
    *   → cache.loading becomes true → skeleton rows shown for missing indices.
+   *
+   * ── Abort ──
+   * `options.signal` is aborted when the page has been scrolled far out of
+   * view before the response arrived, on `reset()` and on unmount. Passing it
+   * on to the request is optional: a response that arrives anyway is used.
    */
   fetchItems: (
     offset: number,
     limit: number,
+    options: { signal: AbortSignal },
   ) => Promise<{ items: T[]; total: number }>
   /**
    * Optional. Fetch just the total count from the server.
@@ -77,7 +84,31 @@ export interface UseTableCacheOptions<T> {
    * default; 0 turns the check off.
    */
   eventLag?: number
+  /**
+   * Most pages kept in memory (default: `Infinity`, every page is kept).
+   * Beyond that, the pages furthest from the visible rows are released and
+   * fetched again when scrolled back to. The first page and the visible ones
+   * are always kept.
+   *
+   * Released pages leave a gap, and a pushed row cannot be placed with
+   * certainty across a gap — the visible pages behind one are then refetched
+   * instead.
+   */
+  maxPages?: number
 }
+
+/** What a pushed change may bring along. */
+export interface MutationOptions {
+  /**
+   * Total row count of the result set after this change, if the event
+   * carries it. Replaces the cache's own bookkeeping and the `fetchCount`
+   * request the change would otherwise cause.
+   */
+  total?: number
+}
+// `upsert` and `remove` also accept a number in place of these options and
+// ignore it, so they can still be handed to an iterator, which passes the
+// index: `items.forEach(cache.upsert)`.
 
 export interface TableCache<T> {
   /** Ref to pass to VirtualTable for scroll correction */
@@ -100,6 +131,12 @@ export interface TableCache<T> {
   /** Get item at absolute index. Returns undefined if page not yet fetched. */
   getItem: (index: number) => T | undefined
   /**
+   * ID of the item at an absolute index, undefined if it is not cached.
+   * VirtualTable uses it as the row's React key (wired up by spreading the
+   * cache), so a row keeps its DOM and local state when rows above it change.
+   */
+  getRowKey: (index: number) => string | undefined
+  /**
    * Pass this to VirtualTable.onRangeChange (or spread the cache return
    * value onto VirtualTable) — triggers page fetches for visible pages.
    */
@@ -118,7 +155,7 @@ export interface TableCache<T> {
    * cached pages, or came from a page the cache does not hold — the cached
    * pages it may have shifted keep rendering and are refetched.
    */
-  upsert: (item: T) => void
+  upsert: (item: T, options?: MutationOptions | number) => void
   /**
    * Remove item by ID.
    * If the item is on a cached page, it is spliced out and subsequent
@@ -135,7 +172,7 @@ export interface TableCache<T> {
    * • Already removed: ignored. Duplicate removals — a re-delivered event, or
    *   two producers reporting the same change — never shrink the table twice.
    */
-  remove: (id: string) => void
+  remove: (id: string, options?: MutationOptions | number) => void
   /** Clear all cached pages. Next render will re-suspend. */
   reset: () => void
   /**
@@ -158,11 +195,18 @@ const PAGE_UNPLACED = -1
 const PAGE_REMOVED = -2
 
 const DEFAULT_EVENT_LAG_MS = 250
+/**
+ * While the rows on screen pass faster than this many milliseconds per
+ * viewport, pages are not asked for: they would be gone before they arrive.
+ */
+const SCROLL_SETTLE_MS = 100
 
 interface CacheState<T> {
   pages: Map<number, T[]>
   totalCount: number
   inflight: Set<number>
+  /** The abort handle of every page request `fetchPage` has in flight */
+  requests: Map<number, AbortController>
   compare: UseTableCacheOptions<T>['compare']
   fetchItems: UseTableCacheOptions<T>['fetchItems']
   fetchCount: UseTableCacheOptions<T>['fetchCount']
@@ -218,6 +262,11 @@ interface CacheState<T> {
    * that was already on its way then answers for a state that has passed.
    */
   countGeneration: number
+  /**
+   * Number of row counts taken from pushed changes (`MutationOptions.total`).
+   * A page request sent before the latest of them answers with an older count.
+   */
+  eventTotals: number
   /** Development only: the "page is not in `compare` order" warning was issued */
   warnedUnsorted: boolean
   /** Development only: the "`compare` leaves ties" warning was issued */
@@ -235,6 +284,12 @@ interface MutationOutcome {
    * it moved none. Pages before it are as they were.
    */
   from: number
+  /**
+   * Rows whose slot now shows something else, as absolute indices (`end`
+   * exclusive, Infinity when every row behind `start` may have moved); null
+   * if none did. Decides whether the change is worth a render.
+   */
+  changed: { start: number; end: number } | null
 }
 
 /** Where a row sorts among the cached rows. */
@@ -275,6 +330,7 @@ function createCacheState<T>(
     pages: new Map([[0, [...firstPage.items]]]),
     totalCount: firstPage.total,
     inflight: new Set(),
+    requests: new Map(),
     compare: options.compare,
     fetchItems: options.fetchItems,
     fetchCount: options.fetchCount,
@@ -288,6 +344,7 @@ function createCacheState<T>(
     dirtyInflight: new Set(),
     uncounted: 0,
     countGeneration: 0,
+    eventTotals: 0,
     warnedUnsorted: false,
     warnedTies: false,
   }
@@ -362,6 +419,9 @@ interface Loader<T> {
 
 const loaders = new Map<string, Loader<any>>()
 
+/** For the requests nothing ever aborts: the shared first page and its refetch. */
+const NEVER_ABORTED = new AbortController().signal
+
 function resolveLoader<T>(
   loaderKey: string,
   fetchItems: UseTableCacheOptions<T>['fetchItems'],
@@ -381,7 +441,7 @@ function resolveLoader<T>(
     seeded: false,
     graceTimer: null,
   }
-  loader.promise = fetchItems(0, pageSize)
+  loader.promise = fetchItems(0, pageSize, { signal: NEVER_ABORTED })
     .then((result) => {
       loader.result = result
       loader.settledAt = performance.now()
@@ -451,6 +511,7 @@ export function useTableCache<T>(
     fetchItems,
     fetchCount,
     eventLag = DEFAULT_EVENT_LAG_MS,
+    maxPages = Infinity,
   } = options
   const compare = tieBreak
     ? withTieBreak(options.compare, getItemId, tieBreak)
@@ -462,6 +523,23 @@ export function useTableCache<T>(
   const rerender = useCallback(() => {
     forceRender((c) => c + 1)
   }, [])
+
+  // ── One render per frame for pushed changes ────────────────────
+  // A burst of subscription events mutates the cache as often as it likes;
+  // the table only has to show the outcome. The render is flushed inside the
+  // frame callback so it is painted together with the scroll correction the
+  // mutations applied, never one frame behind it.
+  const frameRef = useRef<number | null>(null)
+  const scheduleRender = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') {
+      rerender()
+      return
+    }
+    frameRef.current ??= requestAnimationFrame(() => {
+      frameRef.current = null
+      flushSync(rerender)
+    })
+  }, [rerender])
 
   const normalizedKey = Array.isArray(key) ? key.join('-') : String(key)
   const activeKey = [normalizedKey, iteration].join('-')
@@ -505,6 +583,9 @@ export function useTableCache<T>(
       if (evicted?.fetchCountTimer) {
         clearTimeout(evicted.fetchCountTimer)
       }
+      for (const controller of evicted?.requests.values() ?? []) {
+        controller.abort()
+      }
       states.delete(oldest)
     }
   }
@@ -535,21 +616,33 @@ export function useTableCache<T>(
     }
     c.inflight.add(0)
 
-    c.fetchItems(0, pageSize).then((result) => {
-      if (cacheRef.current === c) {
-        c.pages.set(0, result.items)
-        c.totalCount = result.total
-        c.inflight.delete(0)
-        c.dirtyInflight.delete(0)
-        c.stale.delete(0)
-        c.settledAt.set(0, performance.now())
-        c.countSettledAt = performance.now()
-        for (const item of result.items) {
-          c.knownIds.set(c.getItemId(item), 0)
+    c.fetchItems(0, pageSize, { signal: NEVER_ABORTED }).then(
+      (result) => {
+        if (cacheRef.current === c) {
+          c.pages.set(0, result.items)
+          c.totalCount = result.total
+          c.inflight.delete(0)
+          c.dirtyInflight.delete(0)
+          c.stale.delete(0)
+          c.settledAt.set(0, performance.now())
+          c.countSettledAt = performance.now()
+          for (const item of result.items) {
+            c.knownIds.set(c.getItemId(item), 0)
+          }
+          rerender()
         }
-        rerender()
-      }
-    })
+      },
+      (error: unknown) => {
+        // Free the page, or nothing could ever fetch it again. It may still
+        // hold another instance's rows, so it is refetched when next asked for.
+        failPage(c, 0)
+        c.stale.add(0)
+        if (cacheRef.current === c) {
+          rerender()
+        }
+        throw error
+      },
+    )
   }, [pageSize, rerender])
 
   // ── Duplicate key: reseed page 0, and warn once ────────────────
@@ -596,9 +689,15 @@ export function useTableCache<T>(
     retireLoader(activeKey)
   }, [activeKey])
 
-  // ── Drop pending timers on unmount ─────────────────────────────
+  // Timer that asks for the visible pages once a fast scroll has settled
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Where the visible rows started when `onRangeChange` last reported, and when
+  const lastRangeRef = useRef<{ start: number; at: number } | null>(null)
+
+  // ── Drop pending timers and requests on unmount ────────────────
   // The caches themselves need no cleanup: they hang off this instance's ref
-  // and are collected with it. Only the debounce timer outlives a render.
+  // and are collected with it. Timers, a scheduled frame and page requests
+  // outlive a render.
   useEffect(
     () => () => {
       for (const state of states.values()) {
@@ -606,6 +705,17 @@ export function useTableCache<T>(
           clearTimeout(state.fetchCountTimer)
           state.fetchCountTimer = null
         }
+        for (const controller of state.requests.values()) {
+          controller.abort()
+        }
+      }
+      if (settleTimerRef.current) {
+        clearTimeout(settleTimerRef.current)
+        settleTimerRef.current = null
+      }
+      if (frameRef.current !== null) {
+        cancelAnimationFrame(frameRef.current)
+        frameRef.current = null
       }
     },
     [states],
@@ -624,26 +734,69 @@ export function useTableCache<T>(
       }
 
       const offset = pageIndex * pageSize
+      const controller = new AbortController()
+      const totalsSeen = c.eventTotals
       c.inflight.add(pageIndex)
+      c.requests.set(pageIndex, controller)
+      const release = () => {
+        if (c.requests.get(pageIndex) === controller) {
+          c.requests.delete(pageIndex)
+        }
+      }
 
-      c.fetchItems(offset, pageSize).then((result) => {
-        if (cacheRef.current === c) {
-          const overtaken = settlePage(
-            c,
-            pageIndex,
-            result,
-            pageSize,
-            performance.now(),
-          )
-          rerender()
-          if (overtaken) {
-            // Still stale; ask again if it is still on screen.
+      c.fetchItems(offset, pageSize, { signal: controller.signal }).then(
+        (result) => {
+          release()
+          if (cacheRef.current === c) {
+            const overtaken = settlePage(
+              c,
+              pageIndex,
+              result,
+              pageSize,
+              performance.now(),
+              totalsSeen,
+            )
+            const range = c.lastVisibleRange
+            if (range) {
+              evictPages(
+                c,
+                Math.floor(range.start / pageSize),
+                Math.floor(range.end / pageSize),
+                maxPages,
+              )
+            }
+            rerender()
+            if (overtaken) {
+              // Still stale; ask again if it is still on screen.
+              fetchVisibleRangeRef.current()
+            }
+          }
+        },
+        (error: unknown) => {
+          // Either way the page has to be free to be asked for again; left
+          // in flight it would show placeholders for good.
+          release()
+          failPage(c, pageIndex)
+          if (cacheRef.current === c) {
+            rerender()
+          }
+          if (!controller.signal.aborted) {
+            // A real failure. It is not retried here — that would loop while
+            // the server is down — but by the next scroll or pushed change
+            // that finds the page on screen. Re-thrown so it is reported the
+            // way it always was, as an unhandled rejection.
+            throw error
+          }
+          // Aborted because its rows were scrolled away. They may be back on
+          // screen by now — but not while the rows are still flying by: the
+          // settle timer asks for what is on screen once they stop.
+          if (cacheRef.current === c && !settleTimerRef.current) {
             fetchVisibleRangeRef.current()
           }
-        }
-      })
+        },
+      )
     },
-    [pageSize, rerender],
+    [pageSize, rerender, maxPages],
   )
 
   // ── getItem ────────────────────────────────────────────────────
@@ -659,6 +812,14 @@ export function useTableCache<T>(
       return page[offsetInPage]
     },
     [pageSize],
+  )
+
+  const getRowKey = useCallback(
+    (index: number) => {
+      const item = getItem(index)
+      return item === undefined ? undefined : cacheRef.current.getItemId(item)
+    },
+    [getItem],
   )
 
   // ── fetchVisibleRange ─────────────────────────────────────────
@@ -688,10 +849,39 @@ export function useTableCache<T>(
   // ── onRangeChange ─────────────────────────────────────────────
   const onRangeChange = useCallback(
     (range: { start: number; end: number }) => {
-      cacheRef.current.lastVisibleRange = range
+      const c = cacheRef.current
+      const now = performance.now()
+      const fast = isFastScroll(
+        lastRangeRef.current,
+        range,
+        now,
+        SCROLL_SETTLE_MS,
+      )
+      lastRangeRef.current = { start: range.start, at: now }
+      c.lastVisibleRange = range
+
+      // Pages scrolled far away: stop waiting for them, and let go of the
+      // ones furthest off if there are too many.
+      const firstPage = Math.floor(range.start / pageSize)
+      const lastPage = Math.floor(range.end / pageSize)
+      abortOutside(c, firstPage - 1, lastPage + 1)
+      evictPages(c, firstPage, lastPage, maxPages)
+
+      if (settleTimerRef.current) {
+        clearTimeout(settleTimerRef.current)
+        settleTimerRef.current = null
+      }
+      if (fast) {
+        // The rows are flying by; ask once they stop.
+        settleTimerRef.current = setTimeout(() => {
+          settleTimerRef.current = null
+          fetchVisibleRangeRef.current()
+        }, SCROLL_SETTLE_MS)
+        return
+      }
       fetchVisibleRange()
     },
-    [fetchVisibleRange],
+    [fetchVisibleRange, pageSize, maxPages],
   )
 
   // ── debounced fetchCount ────────────────────────────────────────
@@ -728,9 +918,59 @@ export function useTableCache<T>(
     }, 150)
   }, [rerender])
 
+  // What the last render showed of the count and the loading flag
+  const renderedRef = useRef({ totalCount: 0, loading: false })
+
+  // ── What every mutation is followed by ─────────────────────────
+  const finishMutation = useCallback(
+    (
+      c: CacheState<T>,
+      outcome: MutationOutcome,
+      mutation: MutationOptions | number | undefined,
+    ) => {
+      if (outcome.scrollRows !== 0) {
+        tableRef.current?.scrollBy(outcome.scrollRows * rowStride)
+      }
+      // A number is the index an iterator passed along
+      // (`items.forEach(cache.upsert)`), not options.
+      const total = typeof mutation === 'object' ? mutation?.total : undefined
+      const taken =
+        typeof total === 'number' &&
+        takeTotal(c, total, performance.now(), eventLag)
+      if (!taken && outcome.recount) {
+        debouncedFetchCount()
+      }
+
+      // Self-heal: a shift or pull that hits a gap drops or shortens the pages
+      // past it, and a row placed by guess leaves its page stale; refill
+      // whatever of that is visible without waiting for a scroll-triggered
+      // onRangeChange.
+      fetchVisibleRange()
+
+      // Render only if the table would look different: a row on screen, the
+      // row count or the loading flag changed. Everything else is read from
+      // the cache when it scrolls into view.
+      const rendered = renderedRef.current
+      if (
+        showsChange(c, outcome.changed) ||
+        c.totalCount !== rendered.totalCount ||
+        c.inflight.size > 0 !== rendered.loading
+      ) {
+        scheduleRender()
+      }
+    },
+    [
+      rowStride,
+      eventLag,
+      debouncedFetchCount,
+      fetchVisibleRange,
+      scheduleRender,
+    ],
+  )
+
   // ── upsert (sort-aware insert, move or in-place update) ────────
   const upsert = useCallback(
-    (item: T) => {
+    (item: T, mutation?: MutationOptions | number) => {
       const c = cacheRef.current
       const scrollTop = tableRef.current?.scrollTop ?? 0
       // Use scrollTop (not visibleRange which includes overscan).
@@ -745,33 +985,14 @@ export function useTableCache<T>(
         eventLag,
       )
 
-      if (outcome.scrollRows !== 0) {
-        tableRef.current?.scrollBy(outcome.scrollRows * rowStride)
-      }
-      if (outcome.recount) {
-        debouncedFetchCount()
-      }
-
-      // Self-heal: a shift that hits a gap drops the pages past it, and a row
-      // placed by guess leaves its page stale; refill whatever of that is
-      // visible without waiting for a scroll-triggered onRangeChange.
-      fetchVisibleRange()
-
-      rerender()
+      finishMutation(c, outcome, mutation)
     },
-    [
-      rerender,
-      debouncedFetchCount,
-      pageSize,
-      rowStride,
-      fetchVisibleRange,
-      eventLag,
-    ],
+    [finishMutation, pageSize, rowStride, eventLag],
   )
 
   // ── remove ─────────────────────────────────────────────────────
   const remove = useCallback(
-    (id: string) => {
+    (id: string, mutation?: MutationOptions | number) => {
       const c = cacheRef.current
       const scrollTop = tableRef.current?.scrollTop ?? 0
       // Use scrollTop (not visibleRange which includes overscan).
@@ -789,27 +1010,9 @@ export function useTableCache<T>(
         return
       }
 
-      if (outcome.scrollRows !== 0) {
-        tableRef.current?.scrollBy(outcome.scrollRows * rowStride)
-      }
-      if (outcome.recount) {
-        debouncedFetchCount()
-      }
-
-      // Self-heal: surgicalPull leaves the page short when the next
-      // page isn't cached (the client never holds the backfill row).
-      fetchVisibleRange()
-
-      rerender()
+      finishMutation(c, outcome, mutation)
     },
-    [
-      rerender,
-      debouncedFetchCount,
-      pageSize,
-      rowStride,
-      fetchVisibleRange,
-      eventLag,
-    ],
+    [finishMutation, pageSize, rowStride, eventLag],
   )
 
   // ── reset ──────────────────────────────────────────────────────
@@ -818,6 +1021,9 @@ export function useTableCache<T>(
     if (c.fetchCountTimer) {
       clearTimeout(c.fetchCountTimer)
       c.fetchCountTimer = null
+    }
+    for (const controller of c.requests.values()) {
+      controller.abort()
     }
     // Scroll back to top — the old offset is meaningless after a full reset
     tableRef.current?.scrollTo(0)
@@ -829,6 +1035,7 @@ export function useTableCache<T>(
 
   const totalCount = currentCache.totalCount
   const loading = currentCache.inflight.size > 0
+  renderedRef.current = { totalCount, loading }
 
   return useMemo(
     () => ({
@@ -838,6 +1045,7 @@ export function useTableCache<T>(
       totalCount,
       getTotalCount,
       getItem,
+      getRowKey,
       onRangeChange,
       upsert,
       remove,
@@ -851,6 +1059,7 @@ export function useTableCache<T>(
       totalCount,
       getTotalCount,
       getItem,
+      getRowKey,
       onRangeChange,
       upsert,
       remove,
@@ -1069,6 +1278,22 @@ function markStaleBeyondPrefix<T>(cache: CacheState<T>, pageSize: number) {
  * a row found on a stale page alone.
  */
 function locateRow<T>(cache: CacheState<T>, id: string) {
+  const knownPage = cache.knownIds.get(id)
+  if (knownPage === undefined) {
+    // Every row that enters a page is recorded, so an ID never seen is on
+    // none of them.
+    return null
+  }
+  if (knownPage >= 0 && !cache.stale.has(knownPage)) {
+    // `knownIds` follows a row from page to page, so this is where it is —
+    // unless that page has been dropped since.
+    const page = cache.pages.get(knownPage)
+    const idx = page ? page.findIndex((row) => cache.getItemId(row) === id) : -1
+    if (idx !== -1) {
+      return { pageIndex: knownPage, idx, trusted: true }
+    }
+  }
+
   let untrusted: { pageIndex: number; idx: number; trusted: boolean } | null =
     null
   for (const [pageIndex, page] of cache.pages) {
@@ -1284,7 +1509,12 @@ function applyUpsert<T>(
         // A refetch of this page may answer with the row as it was.
         cache.dirtyInflight.add(held.pageIndex)
       }
-      return { scrollRows: 0, recount: false, from: Infinity }
+      return {
+        scrollRows: 0,
+        recount: false,
+        from: Infinity,
+        changed: oneRow(held.pageIndex * pageSize + held.idx),
+      }
     }
   }
 
@@ -1317,7 +1547,12 @@ function placeChangedRow<T>(
         // A refetch of this page may answer with the row as it was.
         cache.dirtyInflight.add(pageIndex)
       }
-      return { scrollRows: 0, recount: false, from: Infinity }
+      return {
+        scrollRows: 0,
+        recount: false,
+        from: Infinity,
+        changed: oneRow(pageIndex * pageSize + idx),
+      }
     }
 
     // The row sorts somewhere else now: take it out and place it again. The
@@ -1329,6 +1564,7 @@ function placeChangedRow<T>(
     }
 
     let from = removed.pageIndex
+    let firstChanged = removed.index
     const placement = findPlacement(cache, item, pageSize, true)
     if (placement) {
       const insertedAt = insertRow(cache, placement, item, pageSize)
@@ -1336,12 +1572,18 @@ function placeChangedRow<T>(
         scrollRows += 1
       }
       from = placement.exact ? Math.min(from, placement.pageIndex) : 0
+      firstChanged = Math.min(firstChanged, insertedAt)
     } else {
       // Moved past the cached rows; the server has it on a page not held here.
       cache.knownIds.set(id, PAGE_UNPLACED)
       markDirtyFrom(cache, 0)
     }
-    return { scrollRows, recount: false, from }
+    return {
+      scrollRows,
+      recount: false,
+      from,
+      changed: { start: firstChanged, end: Infinity },
+    }
   }
 
   // ── Not on a page the cache can vouch for ───────────────────────
@@ -1391,7 +1633,15 @@ function placeChangedRow<T>(
         cache.totalCount += 1
       }
     }
-    return { scrollRows: 0, recount: isNew, from: 0 }
+    return {
+      scrollRows: 0,
+      recount: isNew,
+      from: 0,
+      // Only a copy kept on a stale page shows anything new.
+      changed: located
+        ? oneRow(located.pageIndex * pageSize + located.idx)
+        : null,
+    }
   }
 
   const insertedAt = insertRow(cache, placement, item, pageSize)
@@ -1417,6 +1667,12 @@ function placeChangedRow<T>(
     recount: true,
     // Only a cache that holds every row knows the row came from nowhere else.
     from: holdsAll && placement.exact ? placement.pageIndex : 0,
+    changed: {
+      start: located
+        ? Math.min(insertedAt, located.pageIndex * pageSize + located.idx)
+        : insertedAt,
+      end: Infinity,
+    },
   }
 }
 
@@ -1497,7 +1753,12 @@ function applyRemove<T>(
 
   const from = removed?.trusted ? removed.pageIndex : 0
   trustUntouched(cache, fresh, from)
-  return { scrollRows, recount, from }
+  return {
+    scrollRows,
+    recount,
+    from,
+    changed: removedAt === null ? null : { start: removedAt, end: Infinity },
+  }
 }
 
 /** What a count request has to remember to judge its own answer. */
@@ -1534,6 +1795,128 @@ function settleCount<T>(
   return true
 }
 
+function oneRow(index: number) {
+  return { start: index, end: index + 1 }
+}
+
+/**
+ * Take the row count a pushed change brought along. It is the server's count
+ * after that change, so it stands in for the count request the change asked
+ * for — and whatever count or page request is in flight is from before it.
+ *
+ * Returns false, and leaves the count alone, while the count the cache has
+ * came with a response moments ago: that response may already include this
+ * change and later ones, which would make the pushed count the older of the
+ * two (see `eventLag`). The change is then handled as if it carried none.
+ */
+function takeTotal<T>(
+  cache: CacheState<T>,
+  total: number,
+  now: number,
+  lag: number,
+) {
+  if (lag > 0 && cache.countSettledAt > now - lag) {
+    return false
+  }
+  cache.totalCount = total
+  cache.uncounted = 0
+  cache.countGeneration++
+  cache.eventTotals++
+  return true
+}
+
+/**
+ * Release the pages furthest from the visible ones until at most `maxPages`
+ * are left. Page 0 stays (rows are placed from it on), as do the visible pages
+ * and their neighbours. What is released is a gap like any page never fetched.
+ */
+function evictPages<T>(
+  cache: CacheState<T>,
+  firstVisiblePage: number,
+  lastVisiblePage: number,
+  maxPages: number,
+) {
+  let excess = cache.pages.size - maxPages
+  if (excess <= 0) {
+    return
+  }
+  const distance = (pageIndex: number) =>
+    pageIndex < firstVisiblePage
+      ? firstVisiblePage - pageIndex
+      : pageIndex - lastVisiblePage
+  const candidates = [...cache.pages.keys()]
+    .filter((pageIndex) => pageIndex !== 0 && distance(pageIndex) > 1)
+    .sort((a, b) => distance(b) - distance(a))
+  for (const pageIndex of candidates) {
+    if (excess <= 0) {
+      return
+    }
+    dropPage(cache, pageIndex)
+    excess--
+  }
+}
+
+/**
+ * Abort the page requests outside the given pages: the rows they are for
+ * have been scrolled away. The request stays registered until it settles —
+ * a `fetchItems` that ignores the signal still delivers a usable page.
+ */
+function abortOutside<T>(
+  cache: CacheState<T>,
+  firstPage: number,
+  lastPage: number,
+) {
+  for (const [pageIndex, controller] of cache.requests) {
+    if (pageIndex < firstPage || pageIndex > lastPage) {
+      controller.abort()
+    }
+  }
+}
+
+/**
+ * Whether the visible rows are passing so fast that a page asked for now
+ * would be off screen before it could arrive: at the current speed, more than
+ * a viewport of rows goes by within `settleMs`.
+ */
+function isFastScroll(
+  previous: { start: number; at: number } | null,
+  next: { start: number; end: number },
+  now: number,
+  settleMs: number,
+) {
+  if (!previous) {
+    return false
+  }
+  const elapsed = now - previous.at
+  if (elapsed >= settleMs) {
+    return false
+  }
+  const moved = Math.abs(next.start - previous.start)
+  const visible = Math.max(1, next.end - next.start)
+  return moved * settleMs >= visible * Math.max(1, elapsed)
+}
+
+/** Whether a mutation changed anything the last render showed. */
+function showsChange<T>(
+  cache: CacheState<T>,
+  changed: MutationOutcome['changed'],
+) {
+  if (!changed) {
+    return false
+  }
+  const range = cache.lastVisibleRange
+  return !range || (changed.start < range.end && changed.end > range.start)
+}
+
+/**
+ * A page request ended without a response. The page is free to be asked for
+ * again; what the cache holds of it, and whether it is stale, stays as it was.
+ */
+function failPage<T>(cache: CacheState<T>, pageIndex: number) {
+  cache.inflight.delete(pageIndex)
+  cache.dirtyInflight.delete(pageIndex)
+}
+
 /**
  * Take a page response into the cache. Returns true when a mutation overtook
  * the request: the page then stays stale and has to be fetched again.
@@ -1544,6 +1927,8 @@ function settlePage<T>(
   result: { items: T[]; total: number },
   pageSize: number,
   now: number,
+  /** `eventTotals` when the request was sent; omitted, the count is taken */
+  totalsSeen?: number,
 ) {
   cache.inflight.delete(pageIndex)
   const overtaken = cache.dirtyInflight.delete(pageIndex)
@@ -1566,10 +1951,14 @@ function settlePage<T>(
   }
 
   cache.pages.set(pageIndex, result.items)
-  cache.totalCount = result.total
-  cache.countSettledAt = now
-  // Nothing overtook this request, so the total covers every row so far.
-  cache.uncounted = 0
+  if (totalsSeen === undefined || totalsSeen === cache.eventTotals) {
+    cache.totalCount = result.total
+    cache.countSettledAt = now
+    // Nothing overtook this request, so the total covers every row so far.
+    cache.uncounted = 0
+  }
+  // Otherwise a pushed change has brought a count since the request was sent,
+  // and that one is the newer of the two.
   cache.stale.delete(pageIndex)
   cache.settledAt.set(pageIndex, now)
   for (const item of result.items) {
@@ -1712,7 +2101,13 @@ export const internals = {
   applyUpsert,
   applyRemove,
   settlePage,
+  failPage,
   beginCount,
   settleCount,
+  takeTotal,
+  evictPages,
+  abortOutside,
+  isFastScroll,
+  showsChange,
 }
 export type { CacheState }

@@ -53,8 +53,9 @@ When `minWidth` is set on a column, it prevents the column from collapsing below
 
 1. **Scroll handler** — On every scroll event, `VirtualTable` calculates the visible row range from `scrollTop`, `clientHeight`, and `rowHeight`.
 2. **Synchronous update** — The new range is applied synchronously to prevent visual tearing during fast scrolling.
-3. **Absolute positioning** — Each row is positioned using `translateY(index × rowHeight)`. A container element is sized to `totalCount × rowHeight` to give the scrollbar correct proportions.
-4. **CSS containment** — Rows use `contain: layout style paint` and `will-change: transform` for optimal compositing.
+3. **Absolute positioning** — Each row is positioned using `translateY(index × rowHeight)`. A container element is sized to `totalCount × rowHeight` to give the scrollbar correct proportions — capped at 15 million pixels, beyond which the scroll position is scaled so that every row stays reachable (see [Very Long Tables](/reference/01-virtual-table/#very-long-tables)).
+4. **Memoized rows** — A row is rendered when it comes into view or when the table's parent renders. Rows that merely stay visible during a scroll are not rendered again, and with `getRowKey` they are keyed by item rather than by position.
+5. **CSS containment** — Rows use `contain: layout style paint` and `will-change: transform` for optimal compositing.
 
 ### `onRangeChange` callback
 

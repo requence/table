@@ -56,13 +56,14 @@ import { VirtualTable } from '@requence/table'
 | `rowGap` | `number` | `0` | Gap between rows in pixels. When set, rows are spaced `rowHeight + rowGap` pixels apart while each row remains `rowHeight` tall. The gap area is transparent, showing the container background. |
 | `overscan` | `number` | `5` | Number of extra rows rendered above and below the viewport. |
 | `onRangeChange` | `(range: { start: number; end: number }) => void` | — | Called when the visible row range changes. Use this to trigger data fetches for the newly visible indices. |
+| `getRowKey` | `(index: number) => string \| number \| undefined` | — | Stable key for the row at an index, `undefined` if it has none yet. With it a row keeps its DOM node and local state when rows are inserted or removed above it; without it rows are keyed by index. `useTableCache` returns one, so `{...cache}` wires it up. |
 | `className` | `string \| ((columns) => string)` | — | Additional class name for the outer container. Can be a callback that receives the parsed column definitions. |
 | `style` | `CSSProperties \| ((columns) => CSSProperties)` | — | Additional inline styles for the outer container. Can be a callback that receives the parsed column definitions. |
 | `aria-label` | `string` | — | Accessible label for the table element. |
 | `children` | `ReactNode` | — | Sub-components (Header, Body, SkeletonRow, Empty, Footer). |
 | `adjustScrollPosition` | `boolean` | `true` | Whether the imperative `scrollBy` handle adjusts scroll position. Set to `false` to disable programmatic scroll correction. |
 
-| `onScroll` | `(scrollTop: number, scrollHeight: number) => void` | — | Called on every scroll event with the current scroll position and total scrollable height. |
+| `onScroll` | `(scrollTop: number, scrollHeight: number) => void` | — | Called on every scroll event with the current scroll position and total scrollable height, both in the dataset's pixels (see [Very Long Tables](#very-long-tables)). |
 | `ref` | `React.Ref<VirtualTableHandle>` | — | Ref to access the imperative handle. See [VirtualTableHandle](#virtualtablehandle). |
 
 `VirtualTable` accepts an optional generic type parameter that flows through to the column definitions received by `className` and `style` callbacks:
@@ -92,6 +93,24 @@ import type { VirtualTableHandle } from '@requence/table'
 | `scrollTop` | `number` (readonly) | Current scroll position in pixels. |
 | `scrollTo` | `(px: number) => void` | Scroll to an absolute pixel offset. |
 | `scrollBy` | `(px: number) => void` | Adjust the scroll position by the given number of pixels. Gated by the `adjustScrollPosition` prop. |
+
+All three work in the dataset's pixels — row index × (`rowHeight` + `rowGap`) — whatever the real height of the scroll container (see [Very Long Tables](#very-long-tables)).
+
+## Row Rendering
+
+The render function passed to `VirtualTable.Body` is called for a row when the row comes into view and whenever `VirtualTable` is rendered by its parent. A scroll alone does not call it again for rows that merely stay visible, so scrolling by one row renders one row.
+
+This means new row content has to arrive through a render of the component that renders `VirtualTable`. `useTableCache` does that for every change that is visible. If you read from a mutable store of your own inside the render function, make sure a change to it re-renders that component.
+
+## Very Long Tables
+
+Browsers stop laying out an element beyond a maximum height — about 17.9 million pixels in Firefox, 33.5 million in Chrome and Safari — and rows past it could never be scrolled to. `VirtualTable` therefore caps the height of its body at **15 million pixels** (375,000 rows of 40 px) and, for a longer dataset, scales the scroll position: the scrollbar's travel still covers every row.
+
+Below the cap nothing changes. Above it:
+
+- One pixel of scrolling moves the rows by more than one pixel — 1.6 pixels for 600,000 rows of 40 px. Wheel and keyboard scrolling feel proportionally faster.
+- Scroll correction for rows inserted or removed above the viewport is approximate, because the correction can be smaller than the browser's scroll resolution.
+- `scrollTop`, `scrollTo`, `scrollBy` and `onScroll` keep speaking in the dataset's pixels, so code that computes row positions does not have to know about the cap.
 
 
 ## Sub-Components
@@ -144,7 +163,7 @@ Provides the render function for each row.
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `children` | `(index: number) => ReactNode \| null` | — | **Required.** Render function called for each visible row index. Return `null` to render the skeleton row instead (e.g. when the item hasn't been fetched yet). |
+| `children` | `(index: number) => ReactNode \| null` | — | **Required.** Render function called for each visible row index. Return `null` to render the skeleton row instead (e.g. when the item hasn't been fetched yet). See [Row Rendering](#row-rendering) for when it is called. |
 
 ### `VirtualTable.Row`
 

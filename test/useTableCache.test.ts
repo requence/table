@@ -9,8 +9,14 @@ const {
   applyUpsert,
   applyRemove,
   settlePage,
+  failPage,
   beginCount,
   settleCount,
+  takeTotal,
+  evictPages,
+  abortOutside,
+  isFastScroll,
+  showsChange,
 } = internals
 
 /* ── A server, a subscription and a viewport around the cache ──── */
@@ -39,6 +45,8 @@ interface PendingFetch {
   pageIndex: number
   /** What the server read; null until it has */
   read: Page | null
+  /** The cache's `eventTotals` when the request was sent */
+  totalsSeen: number
 }
 
 interface WorldOptions {
@@ -48,12 +56,18 @@ interface WorldOptions {
   view: number
   /** The cache's `eventLag`, in ticks of the world's clock */
   eventLag: number
+  /** The cache's `maxPages` (default: every page is kept) */
+  maxPages?: number
+  /** Whether pushed changes carry the server's row count */
+  totals?: boolean
 }
 
 class World {
   readonly pageSize: number
   readonly view: number
   readonly eventLag: number
+  readonly maxPages: number
+  readonly totals: boolean
   readonly server: Row[]
   readonly cache: CacheState<Row>
   now = 0
@@ -74,6 +88,8 @@ class World {
     this.pageSize = options.pageSize
     this.view = options.view
     this.eventLag = options.eventLag
+    this.maxPages = options.maxPages ?? Infinity
+    this.totals = options.totals ?? false
     this.server = [...options.rows].sort(compare)
     this.cache = createCacheState<Row>(
       {
@@ -104,7 +120,13 @@ class World {
     this.server.push(row)
     this.server.sort(compare)
     const pushed = { ...row }
-    this.events.push(() => this.afterMutation(this.upsert(pushed)))
+    const total = this.pushedTotal()
+    this.events.push(() => this.afterMutation(this.upsert(pushed), total))
+  }
+
+  /** The count a change made now carries when it is pushed. */
+  private pushedTotal() {
+    return this.totals ? this.server.length : undefined
   }
 
   update(id: string, key?: number) {
@@ -115,7 +137,8 @@ class World {
       this.server.sort(compare)
     }
     const pushed = { ...row }
-    this.events.push(() => this.afterMutation(this.upsert(pushed)))
+    const total = this.pushedTotal()
+    this.events.push(() => this.afterMutation(this.upsert(pushed), total))
   }
 
   remove(id: string) {
@@ -123,6 +146,7 @@ class World {
       this.server.findIndex((row) => row.id === id),
       1,
     )
+    const total = this.pushedTotal()
     this.events.push(() =>
       this.afterMutation(
         applyRemove(
@@ -133,6 +157,7 @@ class World {
           this.now,
           this.eventLag,
         ),
+        total,
       ),
     )
   }
@@ -172,6 +197,7 @@ class World {
 
   private afterMutation(
     outcome: { scrollRows: number; recount: boolean } | null,
+    total?: number,
   ) {
     if (!outcome) {
       return
@@ -183,7 +209,10 @@ class World {
       )
       this.cache.lastVisibleRange = this.range()
     }
-    if (outcome.recount) {
+    const taken =
+      total !== undefined &&
+      takeTotal(this.cache, total, this.now, this.eventLag)
+    if (!taken && outcome.recount) {
       this.requestCount()
     }
     this.fetchVisible()
@@ -192,7 +221,18 @@ class World {
   scrollTo(row: number) {
     this.firstVisibleRow = row
     this.cache.lastVisibleRange = this.range()
+    this.evict()
     this.fetchVisible()
+  }
+
+  private evict() {
+    const { start, end } = this.range()
+    evictPages(
+      this.cache,
+      Math.floor(start / this.pageSize),
+      Math.floor(end / this.pageSize),
+      this.maxPages,
+    )
   }
 
   fetchVisible() {
@@ -206,7 +246,11 @@ class World {
     for (let pageIndex = startPage; pageIndex <= endPage; pageIndex++) {
       if (needsFetch(cache, pageIndex, pageSize)) {
         cache.inflight.add(pageIndex)
-        this.fetches.push({ pageIndex, read: null })
+        this.fetches.push({
+          pageIndex,
+          read: null,
+          totalsSeen: cache.eventTotals,
+        })
       }
     }
   }
@@ -226,7 +270,9 @@ class World {
       fetch.read!,
       this.pageSize,
       this.now,
+      fetch.totalsSeen,
     )
+    this.evict()
     if (overtaken) {
       this.fetchVisible()
     }
@@ -930,6 +976,255 @@ describe('a change pushed after a page that already contains it', () => {
   })
 })
 
+/* ── A request that fails ────────────────────────────────────── */
+
+describe('a page request that fails', () => {
+  test('leaves the page free to be asked for again', () => {
+    const w = world(12)
+    w.scrollTo(8)
+    expect(needsFetch(w.cache, 2, w.pageSize)).toBe(false)
+
+    failPage(w.cache, 2)
+
+    expect(w.cache.inflight.has(2)).toBe(false)
+    expect(needsFetch(w.cache, 2, w.pageSize)).toBe(true)
+  })
+
+  test('keeps a page that was being refetched, still marked stale', () => {
+    const w = world(12)
+    show(w, 8)
+    w.cache.stale.add(2)
+    w.fetchVisible()
+
+    failPage(w.cache, 2)
+
+    expect(w.ids(2)).toEqual(['i', 'j', 'k', 'l'])
+    expect(w.cache.stale.has(2)).toBe(true)
+    expect(needsFetch(w.cache, 2, w.pageSize)).toBe(true)
+  })
+
+  test('forgets that a change overtook the request', () => {
+    const w = world(12)
+    w.scrollTo(8)
+    push(w, () => w.insert({ id: 'new', key: 15, v: 0 }))
+    expect(w.cache.dirtyInflight.has(2)).toBe(true)
+
+    failPage(w.cache, 2)
+
+    expect(w.cache.dirtyInflight.has(2)).toBe(false)
+  })
+})
+
+/* ── Doing less work ─────────────────────────────────────────── */
+
+describe('finding a row', () => {
+  test('looks on the page the row was last placed on, not through all of them', () => {
+    const w = world(40, { view: 40 })
+    w.settle()
+    let lookups = 0
+    const getItemId = w.cache.getItemId
+    w.cache.getItemId = (row) => {
+      lookups++
+      return getItemId(row)
+    }
+
+    // Row `z` is the second on page 6 of 10
+    push(w, () => w.update('z'))
+
+    expect(w.problem()).toBeNull()
+    expect(lookups).toBeLessThanOrEqual(w.pageSize + 1)
+  })
+})
+
+describe('what a change shows', () => {
+  /** Twelve rows on three pages, rows 4–6 on screen. */
+  function scrolled() {
+    const w = world(12)
+    show(w, 8)
+    show(w, 4)
+    return w
+  }
+  const upsert = (w: World, row: Row) =>
+    applyUpsert(w.cache, row, w.pageSize, w.firstVisibleRow, w.now, 0)
+
+  test('a row replaced on screen is shown', () => {
+    const w = scrolled()
+
+    const outcome = upsert(w, { id: 'f', key: 60, v: 1 })
+
+    expect(outcome.changed).toEqual({ start: 5, end: 6 })
+    expect(showsChange(w.cache, outcome.changed)).toBe(true)
+  })
+
+  test('a row replaced off screen is not', () => {
+    const w = scrolled()
+
+    const below = upsert(w, { id: 'k', key: 110, v: 1 })
+    const above = upsert(w, { id: 'a', key: 10, v: 1 })
+
+    expect(showsChange(w.cache, below.changed)).toBe(false)
+    expect(showsChange(w.cache, above.changed)).toBe(false)
+  })
+
+  test('a row inserted above the screen moves what is on it', () => {
+    const w = scrolled()
+
+    const outcome = upsert(w, { id: 'new', key: 15, v: 0 })
+
+    expect(outcome.changed).toEqual({ start: 1, end: Infinity })
+    expect(showsChange(w.cache, outcome.changed)).toBe(true)
+  })
+
+  test('a row inserted below the screen does not', () => {
+    const w = scrolled()
+
+    const outcome = upsert(w, { id: 'new', key: 115, v: 0 })
+
+    expect(showsChange(w.cache, outcome.changed)).toBe(false)
+  })
+
+  test('a row the cache cannot place changes nothing on any page', () => {
+    const w = world(40)
+
+    const outcome = upsert(w, { id: 'new', key: 395, v: 0 })
+
+    expect(outcome.changed).toBeNull()
+  })
+
+  test('a removal moves the rows behind it', () => {
+    const w = scrolled()
+
+    const outcome = applyRemove(w.cache, 'c', w.pageSize, 4, w.now, 0)
+
+    expect(outcome!.changed).toEqual({ start: 2, end: Infinity })
+  })
+})
+
+describe('a row count pushed with a change', () => {
+  test('replaces the count without a request', () => {
+    const w = world(40, { totals: true })
+
+    push(w, () => w.insert({ id: 'new', key: 395, v: 0 }))
+
+    expect(w.cache.totalCount).toBe(41)
+    expect(w.countPending).toBe(false)
+  })
+
+  test('is not taken while a count from a response is fresh', () => {
+    const w = world(8, { eventLag: 5 })
+    w.now = 100
+    show(w, 4)
+
+    // The page that just arrived may already be newer than this count.
+    expect(takeTotal(w.cache, 7, w.now, w.eventLag)).toBe(false)
+    expect(w.cache.totalCount).toBe(8)
+
+    w.now += 10
+    expect(takeTotal(w.cache, 7, w.now, w.eventLag)).toBe(true)
+    expect(w.cache.totalCount).toBe(7)
+  })
+
+  test('outlasts a page that was asked for before it', () => {
+    const w = world(40, { totals: true })
+    w.scrollTo(20)
+    const request = w.fetches[0]!
+    w.serverReads(request)
+
+    push(w, () => w.insert({ id: 'new', key: 395, v: 0 }))
+    w.respond(request)
+
+    // The page read 40 rows; the pushed 41 is the newer count.
+    expect(w.cache.totalCount).toBe(41)
+  })
+})
+
+describe('releasing pages', () => {
+  /** A cache with pages 0–9 of 4 rows each. */
+  function tenPages() {
+    const w = world(40, { view: 40 })
+    w.settle()
+    return w.cache
+  }
+
+  test('nothing is released below the limit', () => {
+    const cache = tenPages()
+
+    evictPages(cache, 5, 5, 10)
+
+    expect(cache.pages.size).toBe(10)
+  })
+
+  test('the pages furthest from the screen go first', () => {
+    const cache = tenPages()
+
+    evictPages(cache, 7, 7, 6)
+
+    expect([...cache.pages.keys()].sort((a, b) => a - b)).toEqual([
+      0, 5, 6, 7, 8, 9,
+    ])
+  })
+
+  test('the first page, the visible ones and their neighbours stay', () => {
+    const cache = tenPages()
+
+    evictPages(cache, 4, 5, 1)
+
+    expect([...cache.pages.keys()].sort((a, b) => a - b)).toEqual([
+      0, 3, 4, 5, 6,
+    ])
+  })
+
+  test('a released page is fetched again when it is scrolled to', () => {
+    const w = world(40, { maxPages: 4 })
+    // Pages 0, 9, 7 and 5 are the four it may keep; page 3 is one too many.
+    show(w, 36)
+    show(w, 28)
+    show(w, 20)
+    expect(w.cache.pages.has(9)).toBe(true)
+    show(w, 12)
+    expect(w.cache.pages.has(9)).toBe(false)
+
+    show(w, 36)
+
+    expect(w.settledProblem()).toBeNull()
+  })
+})
+
+describe('scrolling fast', () => {
+  const range = (start: number) => ({ start, end: start + 30 })
+
+  test('the first report is never fast', () => {
+    expect(isFastScroll(null, range(5000), 0, 100)).toBe(false)
+  })
+
+  test('rows that pass by the viewport-load are', () => {
+    expect(isFastScroll({ start: 0, at: 0 }, range(20), 16, 100)).toBe(true)
+  })
+
+  test('a slow scroll is not', () => {
+    expect(isFastScroll({ start: 0, at: 0 }, range(3), 16, 100)).toBe(false)
+  })
+
+  test('a jump after a pause is not, however far', () => {
+    expect(isFastScroll({ start: 0, at: 0 }, range(9000), 400, 100)).toBe(false)
+  })
+
+  test('requests for pages left behind are aborted, the others are not', () => {
+    const cache = world(40).cache
+    const far = new AbortController()
+    const near = new AbortController()
+    cache.requests.set(2, far)
+    cache.requests.set(7, near)
+
+    abortOutside(cache, 6, 8)
+
+    expect(far.signal.aborted).toBe(true)
+    expect(near.signal.aborted).toBe(false)
+    // Still registered: a response that arrives anyway is used.
+    expect(cache.requests.has(2)).toBe(true)
+  })
+})
+
 /* ── Rows that `compare` treats as equal ─────────────────────── */
 
 describe('tieBreak', () => {
@@ -1083,6 +1378,10 @@ interface History {
   keys: number
   /** Ticks a pushed change may trail the server by; 0 pushes at once */
   delay: number
+  /** The cache's `maxPages`; left out, every page is kept */
+  maxPages?: number
+  /** Whether pushed changes carry the server's row count */
+  totals?: boolean
 }
 
 function play(history: History) {
@@ -1102,6 +1401,8 @@ function play(history: History) {
     view,
     // A change pushed `delay` ticks late can trail a page by that much
     eventLag: delay === 0 ? 0 : delay + 1,
+    maxPages: history.maxPages,
+    totals: history.totals,
   })
   /** When each unpushed change was made, oldest first */
   const made: number[] = []
@@ -1210,6 +1511,20 @@ describe('random histories', () => {
           steps: 300,
           initial: seed % (shape.pageSize * 9),
           delay: 0,
+        })
+      }
+    })
+
+    test(`pages released, counts pushed — ${name}`, () => {
+      for (let seed = 1; seed <= 250; seed++) {
+        play({
+          ...shape,
+          seed,
+          steps: 300,
+          initial: seed % (shape.pageSize * 9),
+          delay: seed % 2 === 0 ? 0 : 1 + (seed % 6),
+          maxPages: 3 + (seed % 3),
+          totals: seed % 3 !== 0,
         })
       }
     })

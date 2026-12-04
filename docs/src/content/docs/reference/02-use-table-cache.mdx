@@ -67,9 +67,10 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 | `getItemId` | `(item: T) => string` | — | **Required.** Extracts a unique ID from an item. Used to match items during `upsert` and `remove`. |
 | `compare` | `(a: T, b: T) => number` | — | **Required.** Comparator for sort order. Return negative if `a` comes before `b`, positive if after, `0` if equal. Used by `upsert()` to place a row. Has to order rows exactly as `fetchItems` returns them — see [Matching the Server's Order](#matching-the-servers-order). |
 | `tieBreak` | `'asc' \| 'desc' \| ((a: T, b: T) => number)` | — | Order of rows that `compare` treats as equal: by `getItemId` in the given direction, or by a comparator of its own. Has to match the last `ORDER BY` term of the server. See [Matching the Server's Order](#matching-the-servers-order). |
-| `fetchItems` | `(offset: number, limit: number) => Promise<{ items: T[]; total: number }>` | — | **Required.** Fetches a page of data from the server. Must return the items for the requested range and the total count. See [Suspense Behavior](#suspense-behavior). |
+| `fetchItems` | `(offset: number, limit: number, options: { signal: AbortSignal }) => Promise<{ items: T[]; total: number }>` | — | **Required.** Fetches a page of data from the server. Must return the items for the requested range and the total count. `options.signal` is aborted when the page is no longer needed; using it is optional. See [Suspense Behavior](#suspense-behavior) and [Page Fetching](#page-fetching). |
 | `fetchCount` | `() => Promise<number>` | — | Optional. Fetches just the total count. Called (debounced, 150 ms) after an `upsert` that adds a row or cannot place one, and on every `remove`. See [fetchCount Debouncing](#fetchcount-debouncing). |
 | `eventLag` | `number` | `250` | Longest time, in milliseconds, a pushed change may arrive after a page or count response that already contains it. `0` turns the check off. See [Changes That Race With a Fetch](#changes-that-race-with-a-fetch). |
+| `maxPages` | `number` | `Infinity` | Most pages kept in memory. Beyond that, the pages furthest from the visible rows are released. See [Releasing Pages](#releasing-pages). |
 
 ## TableCache (Return Value)
 
@@ -80,9 +81,10 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
 | `rowGap` | `number` | The `rowGap` value passed in options (or `0`). Included so `{...cache}` wires it up on `VirtualTable` automatically. |
 | `totalCount` | `number` | Current total count. Updated by fetch results and by `upsert`/`remove` mutations. |
 | `getItem` | `(index: number) => T \| undefined` | Returns the item at the given absolute index, or `undefined` if the page containing that index hasn't been fetched yet. |
+| `getRowKey` | `(index: number) => string \| undefined` | ID of the item at the given absolute index, or `undefined` if it is not cached. `VirtualTable` uses it as the row's React key — `{...cache}` wires it up — so a row keeps its DOM node and local state when rows are inserted or removed above it. |
 | `onRangeChange` | `(range: { start: number; end: number }) => void` | Pass this directly to `VirtualTable`'s `onRangeChange` prop. Triggers page fetches for any unfetched pages within the range. |
-| `upsert` | `(item: T) => void` | Insert, update or move an item with surgical cache modification. See [Upsert Behavior](#upsert-behavior). |
-| `remove` | `(id: string) => void` | Remove an item by ID with surgical cache adjustment and immediate scroll correction. See [Remove Behavior](#remove-behavior). |
+| `upsert` | `(item: T, options?: { total?: number }) => void` | Insert, update or move an item with surgical cache modification. See [Upsert Behavior](#upsert-behavior) and [A Count Pushed With the Change](#a-count-pushed-with-the-change). |
+| `remove` | `(id: string, options?: { total?: number }) => void` | Remove an item by ID with surgical cache adjustment and immediate scroll correction. See [Remove Behavior](#remove-behavior). |
 | `reset` | `() => void` | Clear all cached pages. See [Reset Behavior](#reset-behavior). |
 | `loading` | `boolean` | `true` when a scroll-triggered page fetch is in-flight. `false` during the initial Suspense-suspended fetch. Use this to show a loading indicator in the header or footer. |
 | `getTotalCount` | `() => number` | Stable callback that returns the current `totalCount`. Useful in event handlers or effects that need the latest count without stale closure issues. |
@@ -108,6 +110,48 @@ const cache = useTableCache(`users-${sortField}-${sortDir}-${filter}`, {
   the current one so a key change can render concurrently (the old rows stay on
   screen while the new dataset suspends); anything older is dropped.
 </Aside>
+
+## Page Fetching
+
+Pages are requested as the rows they hold come into view. Three things keep that from turning into more requests than the table can use:
+
+- **Fast scrolling waits.** While the rows pass faster than a viewport-load per 100 ms — dragging the scrollbar, a hard flick — no page is requested: it would be off screen before it arrived. The pages on screen are requested once the scrolling slows down or stops. A single jump after a pause, and ordinary wheel scrolling, fetch at once.
+- **Requests for pages left behind are aborted.** `fetchItems` receives an `AbortSignal` as `options.signal`. It is aborted when the page has been scrolled more than one page out of view before the response arrived, on `reset()`, and on unmount. Pass it on to `fetch` (or your client's equivalent) to cancel the request; if you ignore it, the response is simply used when it arrives.
+- **A failed request is not left hanging.** If `fetchItems` rejects, the page is free to be requested again and is retried the next time it is on screen during a scroll or a pushed change — not in a loop. The rejection itself is not swallowed: it surfaces as an unhandled promise rejection, so report it from inside `fetchItems` if you want to handle it.
+
+```typescript
+const cache = useTableCache('users', {
+  // ...
+  fetchItems: async (offset, limit, { signal }) => {
+    const res = await fetch(`/api/users?offset=${offset}&limit=${limit}`, {
+      signal,
+    })
+    return res.json()
+  },
+})
+```
+
+## Releasing Pages
+
+By default every fetched page stays in memory for as long as the cache lives. `maxPages` puts a limit on that: once more pages are held, the ones furthest from the visible rows are released and fetched again when scrolled back to. The first page, the visible pages and their direct neighbours are always kept.
+
+<Aside type="caution">
+  A released page leaves a gap, and a pushed row cannot be placed with certainty
+  across a gap: the visible pages behind one are refetched instead of shifted
+  (see [Stale Pages](#stale-pages)). A table that is scrolled deep *and* receives
+  many pushed changes therefore trades memory for requests. Pick a limit well
+  above what a normal session scrolls through.
+</Aside>
+
+The IDs the cache has seen are kept after their page is released. They are what tells a new row from a known one, and are small next to the rows themselves.
+
+## Rendering
+
+Pushed changes do not render one by one. `upsert` and `remove` update the cache at once, and the table is rendered **once per animation frame** — together with the scroll correction, so there is no frame in which the rows have moved and the scroll position has not.
+
+A change that alters nothing on screen does not render at all: an update to a cached row outside the visible range, or a row the cache cannot place, costs no render unless `totalCount` or `loading` changes. The row shows its new content when it is scrolled into view.
+
+`getTotalCount()` always returns the live value; `totalCount` is the value of the last render.
 
 ## Matching the Server's Order
 
@@ -204,11 +248,29 @@ Whatever the cache knows about the ID, a count that settled within [`eventLag`](
   An unknown ID is ambiguous: it may be an item on a page the cache never fetched — the count really did drop — or an ID that was never in this result set at all, e.g. a subscription pushing a change the filter excludes. Decrementing in the second case hides a row the cache still holds, because `totalCount` decides how many of the cached rows the table renders. Deferring to the server is correct for both, which is why `fetchCount` is strongly recommended for any table fed by a subscription.
 </Aside>
 
+## A Count Pushed With the Change
+
+If the event that carries a change also carries the size of the result set after it, pass it along:
+
+```typescript
+subscription.on('upsert', ({ item, total }) => cache.upsert(item, { total }))
+subscription.on('remove', ({ id, total }) => cache.remove(id, { total }))
+```
+
+`total` replaces the cache's own bookkeeping for that change and the `fetchCount` request it would otherwise cause. It has to be the count of the same filtered result set that `fetchItems` returns.
+
+Two details follow from counts arriving on two channels:
+
+- A page response that was requested **before** a pushed count does not overwrite it — the pushed one is newer.
+- A pushed count is **not taken** while the cache's count came from a response within [`eventLag`](#changes-that-race-with-a-fetch): that response may already include this change and later ones. The change is then handled as if it carried no count.
+
+A number in place of the options is ignored, so `items.forEach(cache.upsert)` keeps working.
+
 ## Reset Behavior
 
 `reset()` discards all cached data and resets the viewport:
 
-1. Any pending `fetchCount` timer is cleared.
+1. Any pending `fetchCount` timer is cleared and page requests in flight are aborted.
 2. The scroll position is reset to the top via `scrollTo(0)`.
 3. The internal cache iteration counter is incremented, effectively replacing the cache with a fresh, empty instance.
 4. The next render will re-suspend because no pages exist — the Suspense fallback is shown again while the first page is re-fetched.
